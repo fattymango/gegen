@@ -66,7 +66,8 @@ tot = sum(t[2] for t in tab.values())[..., 0]
 assert np.allclose(tot[tot > 0], 1, atol=1e-5)
 frames = {k: np.full(size[::-1] + (3,), 100 if k == "left" else 140, np.uint8) for k in tab}
 g = R.gains_for(frames, tab)
-out = R.blend(frames, tab, g)
+out = R.blend(frames, R.fast(tab), g)
+assert abs(int(out[tot > 0.99].mean()) - 100 * g['left']) < 2   # overlap blended, gains applied
 assert abs(g["left"] * 100 - g["right"] * 140) < 1 and out.shape == (small.h, small.w, 3)
 
 # the rest of Gegen sees the panorama through camera.parquet / camera_C.npy
