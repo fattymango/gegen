@@ -290,6 +290,44 @@ def predict(cam, p, H_img):
     return p + r.x * scale
 
 
+def sampled(video, n, end, step, chunk=25):
+    """(frame index, frame) for n, n +- step, ... up to end; backwards when end < n. Backwards is decoded front to
+    back a chunk at a time: seeking before every sample re-decodes from the last keyframe each time (was most of
+    the time spent following the camera)."""
+    cap = cv2.VideoCapture(str(video))
+    try:
+        if end >= n:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, n)
+            while n <= end:
+                ok, f = cap.read()
+                if not ok:
+                    return
+                yield n, f
+                for _ in range(step - 1):
+                    cap.grab()
+                n += step
+            return
+        while n >= end:
+            want = range(n, max(end, n - (chunk - 1) * step) - 1, -step)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, want[-1])
+            got = {}
+            for k in range(want[-1], n + 1):
+                if k in want:
+                    ok, f = cap.read()
+                    got[k] = f
+                else:
+                    ok = cap.grab()
+                if not ok:
+                    break
+            for k in want:
+                if got.get(k) is None:
+                    return
+                yield k, got[k]
+            n = want[-1] - step
+    finally:
+        cap.release()
+
+
 def calibrate(video, cam, p0, t0, t1, step_s=0.2, refine_s=1.0, boxes=None, log=None, checkpoint=None):
     """Follow the camera from t0 to t1 (t1 < t0 runs backwards): chain frame-to-frame motion every step_s,
     re-align to the pitch lines every refine_s, search again when lost. Returns rows (t, rx, ry, rz, f, cost).
@@ -297,17 +335,11 @@ def calibrate(video, cam, p0, t0, t1, step_s=0.2, refine_s=1.0, boxes=None, log=
     cap = cv2.VideoCapture(str(video))
     fps = cap.get(cv2.CAP_PROP_FPS)
     step = max(int(round(step_s * fps)), 1)
+    cap.release()
     back = t1 < t0
-    n, end = int(t0 * fps), int(t1 * fps)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, n)
     p, prev, rows, last_refine, cost = np.asarray(p0, float), None, [], None, np.nan
     p_good, last_reloc = p, -1e9
-    while (n >= end) if back else (n <= end):
-        if back:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, n)
-        ok, f = cap.read()
-        if not ok:
-            break
+    for n, f in sampled(video, int(t0 * fps), int(t1 * fps), step):
         t = n / fps
         small = cv2.resize(f, None, fx=SCALE, fy=SCALE)
         gray, grass = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), _grass(small)
@@ -333,13 +365,6 @@ def calibrate(video, cam, p0, t0, t1, step_s=0.2, refine_s=1.0, boxes=None, log=
             if checkpoint:
                 checkpoint(rows)
         prev, prev_grass = gray, grass
-        if back:
-            n -= step
-        else:
-            for _ in range(step - 1):
-                cap.grab()
-            n += step
-    cap.release()
     return rows[::-1] if back else rows
 
 
@@ -602,16 +627,10 @@ def calibrate_h(video, H0, t0, t1, step_s=0.2, refine_s=0.8, log=None, checkpoin
     cap = cv2.VideoCapture(str(video))
     fps = cap.get(cv2.CAP_PROP_FPS)
     step = max(int(round(step_s * fps)), 1)
+    cap.release()
     back = t1 < t0
-    n, end = int(t0 * fps), int(t1 * fps)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, n)
     p, prev, rows, last_refine, cost = _h_norm(H0), None, [], None, np.nan
-    while (n >= end) if back else (n <= end):
-        if back:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, n)
-        ok, f = cap.read()
-        if not ok:
-            break
+    for n, f in sampled(video, int(t0 * fps), int(t1 * fps), step):
         t = n / fps
         small = cv2.resize(f, None, fx=SCALE, fy=SCALE)
         gray, grass = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), _grass(small)
@@ -629,11 +648,4 @@ def calibrate_h(video, H0, t0, t1, step_s=0.2, refine_s=0.8, log=None, checkpoin
             if checkpoint:
                 checkpoint(rows)
         prev, prev_grass = gray, grass
-        if back:
-            n -= step
-        else:
-            for _ in range(step - 1):
-                cap.grab()
-            n += step
-    cap.release()
     return rows[::-1] if back else rows

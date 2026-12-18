@@ -66,8 +66,10 @@ def blur_numbers(im):
 
 
 def _dino():
+    import torch
     from transformers import AutoModel
-    return AutoModel.from_pretrained("facebook/dinov2-small").eval()
+    m = AutoModel.from_pretrained("facebook/dinov2-small").eval()
+    return m.to("cuda").half() if torch.cuda.is_available() else m   # GPU: the slow part of this stage, ~20x faster
 
 
 def fingerprints(ims, m, batch=64):
@@ -78,8 +80,8 @@ def fingerprints(ims, m, batch=64):
     for i in range(0, len(ims), batch):
         x = np.stack([(blur_numbers(im) / 255.0 - mean) / std for im in ims[i:i + batch]]).transpose(0, 3, 1, 2)
         with torch.no_grad():
-            h = m(pixel_values=torch.tensor(x, dtype=torch.float32)).last_hidden_state
-        out.append(torch.nn.functional.normalize(torch.cat([h[:, 0], h[:, 1:].mean(1)], 1), dim=1).numpy())
+            h = m(pixel_values=torch.tensor(x, dtype=m.dtype, device=m.device)).last_hidden_state.float()
+        out.append(torch.nn.functional.normalize(torch.cat([h[:, 0], h[:, 1:].mean(1)], 1), dim=1).cpu().numpy())
     return np.vstack(out)
 
 
