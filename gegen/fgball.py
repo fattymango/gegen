@@ -25,14 +25,86 @@ BODY_BALLS = 5       # look this many ball sizes below a blob...
 BODY_SHARE = 0.25    # ...if that much of it is moving, the blob is the head of a player the detector missed
 
 
+PLAYER_M = 1.75      # a standing player's height (m): how tall he should look wherever his feet are
+
+
 def expected(pano, L, W, ball_m=0.22, margin=2.0):
-    """Per pixel of the panorama: a ball's size in px there, and whether that ground spot is on (or by) the pitch."""
+    """Per pixel of the panorama (as a ground point): a ball's size there in px, whether it is on (or by) the pitch,
+    and how tall a standing player whose feet are there looks (px; ~30 on the far touchline, 150+ near the mast)."""
     vv, uu = np.mgrid[0:pano.h, 0:pano.w]
     xy = pano.to_pitch(uu.ravel(), vv.ravel())
     r = np.hypot(xy[:, 0] - pano.C[0], xy[:, 1] - pano.C[1])
     size = (ball_m / np.hypot(r, pano.C[2]) * pano.f).reshape(pano.h, pano.w)
     on = ((xy[:, 0] > -margin) & (xy[:, 0] < L + margin) & (xy[:, 1] > -margin) & (xy[:, 1] < W + margin))
-    return np.nan_to_num(size, nan=0.0), on.reshape(pano.h, pano.w)
+    head, _ = pano.project(None, np.nan_to_num(xy), z=-PLAYER_M)
+    tall = np.where(np.isfinite(xy).all(1), vv.ravel() - head[:, 1], 0.0).reshape(pano.h, pano.w)
+    return np.nan_to_num(size, nan=0.0), on.reshape(pano.h, pano.w), np.clip(tall, 0, None)
+
+
+SIZE_RANGE = (0.45, 1.7)      # a player box this many times the expected height for where his feet are (crouching
+                              # to stretching): outside it the box is not a player standing there
+CONF_FAR, CONF_NEAR = 0.2, 0.35   # detection confidence kept: down to 0.2 where players look small...
+TALL_FAR, TALL_NEAR = 30, 90      # ...(expected height <= 30 px), the usual 0.35 from 90 px
+
+
+def at(img, u, v):
+    """img values at pixels (u, v), clipped to the picture."""
+    h, w = img.shape
+    return img[np.clip(np.asarray(v, int), 0, h - 1), np.clip(np.asarray(u, int), 0, w - 1)]
+
+
+def size_ok(dets, tall):
+    """Player detections that fit their place: height within SIZE_RANGE of a player standing there, and confidence
+    above a bar that drops where players are small (far side: few pixels, the detector is less sure)."""
+    e = at(tall, (dets.x0 + dets.x1) / 2, dets.y1 - 1)
+    ratio = (dets.y1 - dets.y0) / np.maximum(e, 1)
+    bar = np.interp(e, [TALL_FAR, TALL_NEAR], [CONF_FAR, CONF_NEAR])
+    return (e > 0) & (ratio >= SIZE_RANGE[0]) & (ratio <= SIZE_RANGE[1]) & (dets.conf >= bar)
+
+
+BALL_SIZE_RANGE = (0.5, 3.0)   # detector ball box vs the ball's expected size where it is (boxes run loose)
+BALL_FAR_PX = 8                # where the ball is expected this small or smaller...
+BALL_FAR_BOOST = 1.5           # ...a right-sized detection's confidence is raised this much (capped at BALL_BOOST_MAX)
+BALL_BOOST_MAX = 0.5
+
+
+def ball_sized(cands, size):
+    """The detector's ball candidates judged by size for their place: wrong-sized ones dropped (a head, a light, a
+    ball-like patch far bigger or smaller than a ball there); right-sized ones where the ball is a few pixels get a
+    confidence boost, since that is where the detector is least sure. Motion candidates are already size-checked."""
+    c = cands.copy()
+    e = at(size, (c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2)
+    ratio = np.maximum(c.x1 - c.x0, c.y1 - c.y0) / np.maximum(e, 0.5)
+    keep = (e > 0) & (ratio >= BALL_SIZE_RANGE[0]) & (ratio <= BALL_SIZE_RANGE[1])
+    far = keep & (e <= BALL_FAR_PX)
+    c.loc[far, "conf"] = np.minimum(c.loc[far, "conf"] * BALL_FAR_BOOST, np.maximum(c.loc[far, "conf"], BALL_BOOST_MAX))
+    return c[keep]
+
+
+PEOPLE_DIFF = 18     # grey levels: moving pixels for whole silhouettes (a little looser than for the ball)
+PEOPLE_SIZE = (0.6, 1.5)   # silhouette height vs a standing player there
+PEOPLE_ASPECT = (0.15, 0.8)   # width / height: a shadow on the grass is flat and wide, two players side by side too wide
+PEOPLE_CONF = 0.4    # confidence given to a silhouette the detector missed
+
+
+def people(grey, bg, tall, on, boxes):
+    """Player-shaped moving silhouettes no detection covers: (x0, y0, x1, y1)."""
+    fg = ((cv2.absdiff(grey, bg) > PEOPLE_DIFF) & on).astype(np.uint8)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((5, 3), np.uint8))
+    n, _, st, _ = cv2.connectedComponentsWithStats(fg)
+    out = []
+    for x, y, w, h, a in st[1:]:
+        if h < 12:
+            continue
+        e = at(tall, x + w / 2, y + h - 1)
+        if not (e > 0 and PEOPLE_SIZE[0] * e <= h <= PEOPLE_SIZE[1] * e and PEOPLE_ASPECT[0] <= w / h <= PEOPLE_ASPECT[1]
+                and a >= 0.25 * w * h):
+            continue
+        u, v = x + w / 2, y + h
+        if len(boxes) and ((boxes[:, 0] - 3 <= u) & (u <= boxes[:, 2] + 3) & (boxes[:, 1] <= v) & (v <= boxes[:, 3] + 0.3 * h)).any():
+            continue
+        out.append((x, y, x + w, y + h))
+    return out
 
 
 def blobs(grey, bg, size, on):
@@ -117,20 +189,21 @@ def shirt(frame, grey, bg, box):
     return tuple(cv2.cvtColor(frame[ys:ye, xs:xe], cv2.COLOR_BGR2Lab)[m].mean(0))
 
 
-def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, shirts=None):
+def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, shirts=None, find_people=False):
     """Ball candidate rows (kind ball_cand, source motion) for every analysed frame of the panorama video. Streams:
     the background is the median of the past BG_SPAN_S of frames, one per BG_STEP_S (a few frames in memory).
     shirts: detection rows (frame, x0..y1) whose shirt colour to measure against the background as well; their
-    Lab colours come back in shirts' order as a second result."""
+    Lab colours come back in shirts' order as a second result. find_people: also player-shaped moving silhouettes
+    none of shirts' boxes cover (third result: player rows, source motion; needs shirts = all player detections)."""
     from collections import deque
-    size, on = expected(pano, L, W)
+    size, on, tall = expected(pano, L, W)
     cap = cv2.VideoCapture(str(video))
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     ring = deque(maxlen=int(BG_SPAN_S / BG_STEP_S) + 1)
     every, sample = int(round(BG_EVERY_S * fps)), int(round(BG_STEP_S * fps))
     rows, bg = [], None
     want = shirts.groupby("frame").groups if shirts is not None else {}
-    lab = {}
+    lab, found = {}, []
     for i in range(n):
         if not cap.grab():
             break
@@ -143,10 +216,16 @@ def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, sh
             bg = _median(list(ring))
         if i % stride == 0 and len(ring) >= 3:
             rows += [dict(frame=i, u=u, v=v, w=w, h=h) for u, v, w, h in blobs(grey, bg, size, on)]
+            frame = None
             if shirts is not None and i in want:
                 frame = cap.retrieve()[1]
                 for k, b in zip(want[i], shirts.loc[want[i], ["x0", "y0", "x1", "y1"]].to_numpy()):
                     lab[k] = shirt(frame, grey, bg, b)
+            if find_people:
+                boxes = shirts.loc[want[i], ["x0", "y0", "x1", "y1"]].to_numpy() if shirts is not None and i in want else np.zeros((0, 4))
+                for b in people(grey, bg, tall, on, boxes):
+                    frame = cap.retrieve()[1] if frame is None else frame
+                    found.append(dict(frame=i, x0=b[0], y0=b[1], x1=b[2], y1=b[3], **dict(zip("LAB", shirt(frame, grey, bg, b)))))
         if i % 2500 == 0:
             log(f"motion ball candidates: frame {i}/{n}")
     cap.release()
@@ -162,4 +241,10 @@ def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, sh
         return out
     cols = pd.DataFrame([lab.get(k, (np.nan,) * 3) for k in shirts.index], index=shirts.index, columns=["L", "A", "B"])
     log(f"shirt colours from moving pixels: {cols.notna().all(1).mean():.0%} of player detections")
-    return out, cols
+    if not find_people:
+        return out, cols
+    extra = pd.DataFrame(found, columns=["frame", "x0", "y0", "x1", "y1", "L", "A", "B"]).assign(
+        kind="player", conf=PEOPLE_CONF, grass=True, ground=True, source="motion")
+    extra["t"] = extra.frame / fps
+    log(f"players the detector missed, from moving silhouettes: {len(extra) / n_an:.2f} per frame")
+    return out, cols, extra

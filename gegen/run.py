@@ -135,11 +135,28 @@ def main():
         players = pd.read_parquet(trk_path)
     elif (a.out / "camera.parquet").exists() and "rig" in pd.read_parquet(a.out / "camera.parquet").columns:
         # two lenses on a mast (gegen.rig): the map is fixed and known before tracking, so track in pitch metres
+        # The background pass also gives ball candidates, shirt colours from each player's own pixels, and players the
+        # detector missed; and with each spot's expected player height, detections are kept by size for their place
         from . import pitch as P0
+        from .fgball import candidates, expected, size_ok
         from .mtrack import track_metres
+        from .rig import Pano
         cam0, C0 = pd.read_parquet(a.out / "camera.parquet"), np.load(a.out / "camera_C.npy")
-        pl = dets[(dets.kind == "player") & (dets.conf >= 0.35) & dets.ground.astype(bool)].reset_index(drop=True)
-        players = track_metres(pl, lambda t, u, v: P0.to_metres(t, u, v, cam0, C0), meta["fps"], meta["stride"])
+        pz0 = json.loads((a.out / "pitch.json").read_text())
+        tm = lambda t, u, v: P0.to_metres(t, u, v, cam0, C0)
+        allp = dets[(dets.kind == "player") & dets.ground.astype(bool)]
+        files = [a.out / f for f in ("ball_motion.parquet", "shirts_motion.parquet", "people_motion.parquet")]
+        if not all(f.exists() for f in files):
+            res = candidates(a.video, allp, Pano(C0), pz0["L"], pz0["W"], tm, meta["fps"], meta["stride"], shirts=allp, find_people=True)
+            for f, r in zip(files, res):
+                r.to_parquet(f)
+        shirts = pd.read_parquet(files[1])
+        ok = shirts.notna().all(axis=1)
+        dets.loc[shirts.index[ok], ["L", "A", "B"]] = shirts[ok].values
+        pl = pd.concat([dets.loc[allp.index], pd.read_parquet(files[2])], ignore_index=True)
+        _, _, tall = expected(Pano(C0), pz0["L"], pz0["W"])
+        pl = pl[size_ok(pl, tall).values].reset_index(drop=True)
+        players = track_metres(pl, tm, meta["fps"], meta["stride"])
         players.to_parquet(trk_path)
     else:
         from .track import track
@@ -188,20 +205,12 @@ def main():
             cam_df, C = P.calibrate_video(a.video, landmarks, players.t.max(), log=print, mode=a.calib_mode)
             cam_df.to_parquet(cam_path)
             np.save(c_path, C)
-    if cam_df is not None and "rig" in cam_df.columns:   # fixed camera: small moving blobs are ball candidates too
-        # ...and a player's own pixels are those unlike the background: shirt colours from them, not from 'not green'
-        mb, sh = a.out / "ball_motion.parquet", a.out / "shirts_motion.parquet"
-        if not (mb.exists() and sh.exists()):
-            from .fgball import candidates
-            from .rig import Pano
-            balls_m, shirts = candidates(a.video, players, Pano(C), P.L, P.W, lambda t, u, v: P.to_metres(t, u, v, cam_df, C),
-                                         meta["fps"], meta["stride"], shirts=players)
-            balls_m.to_parquet(mb)
-            shirts.to_parquet(sh)
-        shirts = pd.read_parquet(sh)
-        ok = shirts.notna().all(axis=1).values
-        players.loc[ok, ["L", "A", "B"]] = shirts.values[ok]
-        dets = pd.concat([dets, pd.read_parquet(mb)], ignore_index=True)
+    if cam_df is not None and (a.out / "ball_motion.parquet").exists():   # fixed camera: small moving blobs are ball candidates too
+        from .fgball import ball_sized, expected
+        from .rig import Pano
+        size, _, _ = expected(Pano(C), P.L, P.W)
+        is_c = dets.kind == "ball_cand"   # ...and the detector's own ball guesses must be a ball's size for where they are
+        dets = pd.concat([dets[~is_c], ball_sized(dets[is_c], size), pd.read_parquet(a.out / "ball_motion.parquet")], ignore_index=True)
     df, centers = build_tracks(dets, players, cam_df, C)
     df.to_parquet(a.out / "tracks.parquet")
     colors = [R.lab_to_hex(c) for c in centers]
