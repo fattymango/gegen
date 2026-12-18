@@ -19,6 +19,7 @@ CROPS_PER_PIECE = 40
 EMB_W, EMB_H = 112, 224     # person-shaped input, multiple of DINOv2's 14 px patch
 TRAIN_STEPS = 1500
 ENSEMBLE = 5
+DECODERS = 3
 
 
 def crop_fingerprints(tracks, video, k=CROPS_PER_PIECE, batch=128):
@@ -35,23 +36,37 @@ def crop_fingerprints(tracks, video, k=CROPS_PER_PIECE, batch=128):
     sel = p.loc[pick]
     want = sel.groupby("frame").groups
     model = _dino()
-    cap, f, rows, buf, out = cv2.VideoCapture(str(video)), 0, [], [], []
-    last = int(sel.frame.max())
-    while f <= last and cap.grab():
-        if f in want:
-            _, im = cap.retrieve()
-            H, W = im.shape[:2]
-            for r in sel.loc[want[f]].itertuples():
-                w, h = r.x1 - r.x0, r.y1 - r.y0
-                c = im[int(max(r.y0 - 0.05 * h, 0)):int(min(r.y1 + 0.02 * h, H)), int(max(r.x0 - 0.1 * w, 0)):int(min(r.x1 + 0.1 * w, W))]
-                if c.size:
-                    buf.append(cv2.resize(cv2.cvtColor(c, cv2.COLOR_BGR2RGB), (EMB_W, EMB_H), interpolation=cv2.INTER_CUBIC))
-                    rows.append(dict(id=r.id, t=r.t, team=int(r.team)))
-            if len(buf) >= batch:
-                out.append(fingerprints(buf, model)); buf = []
-        f += 1
-    if buf:
-        out.append(fingerprints(buf, model))
+    frames = sorted(want)
+
+    def part(fr):   # one stretch of the video: its own decoder, crops fingerprinted in batches as they come
+        rows, buf, out = [], [], []
+        cap, f, last, todo = cv2.VideoCapture(str(video)), fr[0], fr[-1], set(fr)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, f)
+        while f <= last and cap.grab():
+            if f in todo:
+                im = cap.retrieve()[1]
+                H, W = im.shape[:2]
+                for r in sel.loc[want[f]].itertuples():
+                    w, h = r.x1 - r.x0, r.y1 - r.y0
+                    c = im[int(max(r.y0 - 0.05 * h, 0)):int(min(r.y1 + 0.02 * h, H)), int(max(r.x0 - 0.1 * w, 0)):int(min(r.x1 + 0.1 * w, W))]
+                    if c.size:
+                        buf.append(cv2.resize(cv2.cvtColor(c, cv2.COLOR_BGR2RGB), (EMB_W, EMB_H), interpolation=cv2.INTER_CUBIC))
+                        rows.append(dict(id=r.id, t=r.t, team=int(r.team)))
+                if len(buf) >= batch:
+                    out.append(fingerprints(buf, model)); buf = []
+            f += 1
+        cap.release()
+        if buf:
+            out.append(fingerprints(buf, model))
+        return rows, out
+
+    # decoding every frame up to the last crop was most of this step: a few decoders side by side, in frame order
+    from concurrent.futures import ThreadPoolExecutor
+    n = max(1, min(DECODERS, len(frames) // 200))
+    with ThreadPoolExecutor(n) as ex:
+        parts = list(ex.map(part, [list(a) for a in np.array_split(frames, n)]))
+    rows = [r for p_, _ in parts for r in p_]
+    out = [e for _, o in parts for e in o]
     return pd.DataFrame(rows), np.vstack(out)
 
 
@@ -95,15 +110,27 @@ def train_projection(idx, E, steps=TRAIN_STEPS, seed=0):
     crops = {f: g.index.values for f, g in idx.reset_index(drop=True).groupby("id")}
     neg = {f: fr[(fr.team == A.team) & (fr.t0 < A.t1) & (A.t0 < fr.t1) & (fr.index != f)].index.values for f, A in fr.iterrows()}
     pieces = [f for f in crops if len(crops[f]) >= 2 and len(neg[f])]
+    # flat arrays so a whole batch of triplets is drawn at once (drawing them one by one was half this stage's time)
+    ids = list(crops)
+    pos = {f: k for k, f in enumerate(ids)}
+    flat = np.concatenate([crops[f] for f in ids])
+    cnt = np.array([len(crops[f]) for f in ids])
+    start = np.r_[0, np.cumsum(cnt)[:-1]]
+    pk = np.array([pos[f] for f in pieces], dtype=int)
+    nflat = np.concatenate([[pos[g] for g in neg[f]] for f in pieces]) if pieces else np.zeros(0, int)
+    ncnt = np.array([len(neg[f]) for f in pieces])
+    nstart = np.r_[0, np.cumsum(ncnt)[:-1]] if pieces else ncnt
     X = torch.tensor(E)
     proj = torch.nn.Sequential(torch.nn.Linear(E.shape[1], 256), torch.nn.ReLU(), torch.nn.Linear(256, 64))
     opt = torch.optim.Adam(proj.parameters(), 1e-3, weight_decay=1e-4)
     emb = lambda x: torch.nn.functional.normalize(proj(x), dim=1)
     for _ in range(steps if pieces else 0):
-        a, p, q = [], [], []
-        for f in rng.choice(pieces, 256):
-            i, j = rng.choice(crops[f], 2, replace=False)
-            a.append(i); p.append(j); q.append(rng.choice(crops[rng.choice(neg[f])]))
+        k = rng.integers(len(pieces), size=256)
+        u, c = pk[k], cnt[pk[k]]
+        i = rng.integers(c)
+        j = (i + 1 + rng.integers(c - 1)) % c   # a second, different crop of the same piece
+        g = nflat[nstart[k] + rng.integers(ncnt[k])]   # a teammate on screen at the same time
+        a, p, q = flat[start[u] + i], flat[start[u] + j], flat[start[g] + rng.integers(cnt[g])]
         A, P_, N = emb(X[a]), emb(X[p]), emb(X[q])
         loss = torch.relu(0.3 - (A * P_).sum(1) + (A * N).sum(1)).mean()
         opt.zero_grad(); loss.backward(); opt.step()
