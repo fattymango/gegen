@@ -160,6 +160,9 @@ def _seg_dist(p, poly):
     return np.linalg.norm(p[:, None] - (a + t[..., None] * ab), axis=-1).min(1)
 
 
+OFF = 3000.0   # px: a marked point the lens model puts outside its picture (worse than any real miss)
+
+
 def _residuals(x, obs, sizes, pitch):
     C, L, W, lenses = _unpack(x, sizes, pitch)
     LM, LN = landmarks(L, W), lines(L, W)
@@ -169,10 +172,10 @@ def _residuals(x, obs, sizes, pitch):
         for key, u, v in pts:
             if key in LM:
                 uv, ok = lens.project_dirs(np.r_[LM[key], 0.0][None] - C)
-                out += list(uv[0] - (u, v)) if ok[0] else [200.0, 200.0]
+                out += list(uv[0] - (u, v)) if ok[0] else [OFF, OFF]
             else:
                 uv, ok = lens.project_dirs(np.c_[LN[key], np.zeros(len(LN[key]))] - C)
-                out += [_seg_dist(np.array([[u, v]]), uv[ok])[0] if ok.sum() >= 2 else 200.0, 0.0]
+                out += [_seg_dist(np.array([[u, v]]), uv[ok])[0] if ok.sum() >= 2 else OFF, 0.0]
     return np.array(out)
 
 
@@ -180,7 +183,7 @@ def _look(C, target):
     """Rotation vector of a lens at C looking at target (world, z down), picture upright."""
     fwd = np.asarray(target, float) - C
     fwd /= np.linalg.norm(fwd)
-    right = np.cross(fwd, [0, 0, 1.0])   # z is down: fwd x down = picture right
+    right = np.cross([0, 0, 1.0], fwd)   # z is down: down x forward = picture right (+x seen from the near side)
     right /= np.linalg.norm(right)
     down = np.cross(fwd, right)
     return cv2.Rodrigues(np.array([right, down, fwd]))[0].ravel()
@@ -209,7 +212,18 @@ def fit(spec, log=print):
                 tgt = (L0 / 4 if name == "left" else 3 * L0 / 4, W0 / 2, 0.0)
                 x0 += list(_look(C0, tgt)) + [w / 2.6, w / 2, h / 2, 0.0, 0.0]
             x0 = np.array(x0)
-            r = least_squares(_residuals, x0, args=(obs, sizes, pitch), loss="soft_l1", f_scale=4.0, x_scale="jac", max_nfev=4000)
+            # plausible ranges keep the solver off far-away nonsense (a mast 700 m back, a pitch -600 m wide)
+            lo = [-30, 0, -40] + ([20, 12] if pitch is None else [])
+            hi = [L0 + 30 if pitch else 150, 200, -1.5] + ([125, 95] if pitch is None else [])
+            for name in sizes:
+                w, h = sizes[name]
+                lo += [-np.inf] * 3 + [w / 8, 0.35 * w, 0.35 * h, -1.5, -1.5]
+                hi += [np.inf] * 3 + [w, 0.65 * w, 0.65 * h, 1.5, 1.5]
+            x0 = np.clip(x0, np.array(lo) + 1e-6, np.array(hi) - 1e-6)
+            # plain least squares from the rough start, then robust to the odd mis-marked point
+            r = least_squares(_residuals, x0, args=(obs, sizes, pitch), x_scale="jac", bounds=(lo, hi), max_nfev=4000)
+            r = least_squares(_residuals, r.x, args=(obs, sizes, pitch), loss="soft_l1", f_scale=8.0, x_scale="jac",
+                              bounds=(lo, hi), max_nfev=4000)
             if best is None or r.cost < best.cost:
                 best = r
     C, L, W, lenses = _unpack(best.x, sizes, pitch)

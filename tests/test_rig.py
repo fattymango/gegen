@@ -16,6 +16,10 @@ for name, tx in (("left", L / 4), ("right", 3 * L / 4)):
     rv = R._look(C, (tx, W / 2 + 4, 0.0)) + rng.normal(0, 0.03, 3)
     true["lenses"][name] = dict(size=size, rvec=rv.tolist(), K=[[1150, 0, 1925], [0, 1150, 1075], [0, 0, 1]], D=[0.03, -0.01, 0, 0])
 lenses = R.lenses_of(true)
+for lens in lenses.values():   # a real rotation (not a mirror), and seen from the near side the left goal is on the left
+    assert abs(np.linalg.det(lens.R) - 1) < 1e-9
+    uv, ok = lens.project(np.array([[L / 2 - 10, W / 2, 0], [L / 2 + 10, W / 2, 0]]))
+    assert uv[0, 0] < uv[1, 0]
 
 # what a person would mark: landmarks they can see, and a few points along lines
 LM, LN = R.landmarks(L, W), R.lines(L, W)
