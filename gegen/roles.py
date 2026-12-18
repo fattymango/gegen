@@ -97,6 +97,7 @@ LINESMAN_SHARE = 0.85    # ...for this share of a long track (wingers visit the 
 LINESMAN_MIN_ROWS = 150  # ~10 s at 15 analysed fps
 OWN_KIT_RATIO = 0.5      # a shirt this much closer to its team's kit than to the other's is clearly that team: not an official
 OFFICIAL_RATIO = 0.7     # a shirt this much closer to the linesmen's colour than to either kit is an official (one kit for all)
+REF_OVERLAP = 0.1        # ...but there is one referee: a track overlapping a more referee-like one for longer than this share is a player
 
 
 def mark_officials(df):
@@ -125,7 +126,16 @@ def mark_officials(df):
     if lines.any():
         colour = np.average(shirt.values[lines], axis=0, weights=n.values[lines])
         d_off = np.linalg.norm(shirt.values - colour, axis=1)
-        official |= (d_off < OFFICIAL_RATIO * d.min(1)) & (n.values >= 30)
+        ref = np.flatnonzero((d_off < OFFICIAL_RATIO * d.min(1)) & (n.values >= 30) & ~lines)
+        # one referee at a time: most referee-like first, then only tracks not overlapping him in time. A kit close
+        # to the officials' colour (yellow and black stripes vs a yellow referee) otherwise turns whole players into him.
+        t0, t1 = g.t.min().values, g.t.max().values
+        taken = []
+        for i in ref[np.argsort((d_off / d.min(1))[ref])]:
+            over = sum(max(0.0, min(t1[i], t1[j]) - max(t0[i], t0[j])) for j in taken)
+            if over <= REF_OVERLAP * (t1[i] - t0[i]):
+                taken.append(i)
+        official[taken] = True
     ids = shirt.index[official]
     m = df.id.isin(ids) & (df.kind == "player") & ~df.keeper
     df.loc[m, "team"], df.loc[m, "official"] = -1, True

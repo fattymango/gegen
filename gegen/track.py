@@ -216,9 +216,21 @@ def detect(video, stride=2, batch=4, person_min=0.2, ball_min=0.1, max_balls=5, 
     return df, fps, np.array(motion, dtype=np.float32)
 
 
-def track(video, dets, fps, stride, person_conf=0.35, motion=None):
+def grow(xyxy, min_w=0, min_h=0):
+    """Boxes widened / heightened about their centre to at least min_w x min_h px. Only for matching: a far player is
+    ~12 px wide and moves ~9 px between analysed frames, so his boxes barely overlap and BoT-SORT starts a new track."""
+    b = np.asarray(xyxy, float).copy()
+    for lo, hi, m in ((0, 2, min_w), (1, 3, min_h)):
+        pad = np.clip(m - (b[:, hi] - b[:, lo]), 0, None) / 2
+        b[:, lo] -= pad
+        b[:, hi] += pad
+    return b
+
+
+def track(video, dets, fps, stride, person_conf=0.35, motion=None, min_box=(0, 0)):
     """BoT-SORT over cached player detections. With the camera motion and ground check saved by detect() it never
-    touches the video; older caches decode it again for both. Returns tracked players only (balls: ball.path)."""
+    touches the video; older caches decode it again for both. Returns tracked players only (balls: ball.path).
+    min_box: (w, h) px small boxes are grown to for matching only (wide panoramas: tiny far players, gegen.rig)."""
     from trackers import BoTSORTTracker
     tracker = BoTSORTTracker(frame_rate=fps / stride, lost_track_buffer=round(3 * fps / stride),
                              track_activation_threshold=0.4, high_conf_det_threshold=0.5)
@@ -241,7 +253,7 @@ def track(video, dets, fps, stride, person_conf=0.35, motion=None):
             d = sv.Detections.empty()
             d.data["row"] = np.array([], dtype=int)
         else:
-            d = sv.Detections(xyxy=g[["x0", "y0", "x1", "y1"]].values.astype(float), confidence=g.conf.values,
+            d = sv.Detections(xyxy=grow(g[["x0", "y0", "x1", "y1"]].values, *min_box), confidence=g.conf.values,
                               class_id=np.full(len(g), PERSON), data={"row": g.index.values})
         out = tracker.update(d, cmc_transform=motion[k]) if cached else tracker.update(d, f)
         if len(out):
