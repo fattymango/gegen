@@ -120,9 +120,32 @@ def prefetch(items, n=32):
         yield x
 
 
-def detect(video, stride=2, batch=4, person_min=0.2, ball_min=0.1, max_balls=5, resolution=None, weights=None, fast=False):
+def spans(w, k, overlap=0.12):
+    """k side-by-side tiles (x0, x1) across a picture w px wide, overlapping so a player on a seam is whole in one."""
+    if k <= 1:
+        return [(0, w)]
+    tw = int(w / (k - (k - 1) * overlap))
+    return [(int(x), int(x) + tw) for x in np.linspace(0, w - tw, k)]
+
+
+def merge_tiles(parts, cuts, nms=0.5, edge=3):
+    """Tile detections [(x0, x1, sv.Detections in tile px)] -> one sv.Detections in picture px. A box touching a
+    seam inside the picture is a cut-off player (the next tile has him whole): dropped before the overlap NMS."""
+    keep = []
+    for x0, x1, d in parts:
+        xy = d.xyxy.copy()
+        cut = ((xy[:, 0] < edge) & (x0 in cuts)) | ((xy[:, 2] > x1 - x0 - edge) & (x1 in cuts))
+        xy[:, [0, 2]] += x0
+        d = d[~cut]
+        d.xyxy = xy[~cut]
+        keep.append(d)
+    return sv.Detections.merge(keep).with_nms(threshold=nms, class_agnostic=False)
+
+
+def detect(video, stride=2, batch=4, person_min=0.2, ball_min=0.1, max_balls=5, resolution=None, weights=None, fast=False, tiles=1):
     """Store generously (low thresholds, all ball candidates, grass flag) so later stages can be tuned
-    from the cache without re-running the GPU."""
+    from the cache without re-running the GPU. tiles: split each frame into this many side-by-side tiles, each
+    detected at full resolution (wide panoramas, gegen.rig)."""
     from rfdetr import RFDETRMedium
     fps = cv2.VideoCapture(str(video)).get(cv2.CAP_PROP_FPS)
     kw = {k: v for k, v in dict(resolution=resolution, pretrain_weights=weights).items() if v}
@@ -137,11 +160,19 @@ def detect(video, stride=2, batch=4, person_min=0.2, ball_min=0.1, max_balls=5, 
     rows, buf, motion, cmc = [], [], [], new_cmc()
 
     def infer(frames_bgr):
-        imgs = [f[:, :, ::-1].copy() for f in frames_bgr]
-        n = len(imgs)
-        imgs += [imgs[-1]] * (batch - n) if fast else []   # compiled batch size is fixed: pad the last batch
-        dets = predict(imgs, threshold=min(person_min, ball_min))
-        return (dets if isinstance(dets, list) else [dets])[:n]
+        sp = spans(frames_bgr[0].shape[1], tiles)
+        imgs, out = [f[:, a:b, ::-1].copy() for f in frames_bgr for a, b in sp], []
+        for k in range(0, len(imgs), batch):
+            chunk = imgs[k:k + batch]
+            n = len(chunk)
+            chunk += [chunk[-1]] * (batch - n) if fast else []   # compiled batch size is fixed: pad the last batch
+            dets = predict(chunk, threshold=min(person_min, ball_min))
+            out += (dets if isinstance(dets, list) else [dets])[:n]
+        if len(sp) == 1:
+            return out
+        cuts = {x for a, b in sp for x in (a, b)} - {0, frames_bgr[0].shape[1]}
+        return [merge_tiles([(a, b, d) for (a, b), d in zip(sp, out[i * len(sp):(i + 1) * len(sp)])], cuts)
+                for i in range(len(frames_bgr))]
 
     # this video's pitch green, from a first look at frames across the whole match (as pitch_green does)
     cap = cv2.VideoCapture(str(video))

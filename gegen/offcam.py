@@ -329,8 +329,17 @@ def timeline_claimed(df, L=105.0, W=68.0):
     return df, tl
 
 
+def _view(cam, p):
+    """What _inside needs of a camera at params p: its homography, or the panorama itself (gegen.rig)."""
+    return cam.H(p) if hasattr(cam, "H") else cam
+
+
 def _inside(Hm, xy, w, h, edge):
     """Pitch points xy (..., 2) that the camera (homography Hm, picture w x h) shows, more than edge from each border."""
+    if not isinstance(Hm, np.ndarray):   # panorama
+        uv, ok = Hm.project(None, xy.reshape(-1, 2))
+        u, v = uv[:, 0].reshape(xy.shape[:-1]), uv[:, 1].reshape(xy.shape[:-1])
+        return ok.reshape(xy.shape[:-1]) & (u > edge * w) & (u < (1 - edge) * w) & (v > edge * h) & (v < (1 - edge) * h)
     q = np.concatenate([xy, np.ones(xy.shape[:-1] + (1,))], -1) @ Hm.T
     z = q[..., 2]
     u, v = q[..., 0] / np.where(z > 0, z, 1), q[..., 1] / np.where(z > 0, z, 1)
@@ -365,7 +374,7 @@ def keep_out_of_view(tl, cam_df, C, L=105.0, W=68.0, edge=VIEW_EDGE, vmax=EST_MA
     inner = np.zeros((T, N), bool)
     for k in np.flatnonzero((~S).any(1)):
         if not bad[k]:
-            inner[k] = inside(cam.H(prm[k]), X[k], EDGE_BAND)
+            inner[k] = inside(_view(cam, prm[k]), X[k], EDGE_BAND)
     on = pd.DataFrame(S).rolling(STATE_MIN_N, center=True, min_periods=1).mean().values > 0.5
     S = S | (on & ~inner)
     for n in range(N):   # a dashed spell under DASH_MIN_S between two solid ones, at the picture edge: he is cut off
@@ -379,7 +388,7 @@ def keep_out_of_view(tl, cam_df, C, L=105.0, W=68.0, edge=VIEW_EDGE, vmax=EST_MA
         est = ~S[k] & ~np.isnan(X[k, :, 0])
         tgt = X[k].copy()
         if est.any() and not bad[k]:
-            Hm = cam.H(prm[k])
+            Hm = _view(cam, prm[k])
             j = np.flatnonzero(est & inside(Hm, X[k]))
             if len(j):
                 p0 = X[k, j][:, None, :]
@@ -535,7 +544,7 @@ def dashed(tl, cam_df, C, edge=0.0, vmax=EST_MAX_MS, near_s=DASH_NEAR_S, view_m=
     xy = g[["px", "py"]].values
     for k in np.unique(ti[~bad[ti]]):
         m = ti == k
-        Hm = cam.H(prm[k])
+        Hm = _view(cam, prm[k])
         hidden[m] = ~_inside(Hm, xy[m], cam.w, cam.h, edge)
         if isinstance(cam, P.Camera):   # feet just under the picture: his body is in it, so he would be seen
             import cv2

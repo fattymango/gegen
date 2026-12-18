@@ -103,6 +103,7 @@ def main():
     ap.add_argument("--dark-team", default="Team A", help="name of the team in the darker kit (for the report)")
     ap.add_argument("--light-team", default="Team B", help="name of the team in the lighter kit")
     ap.add_argument("--fast", action="store_true", help="half-precision compiled detector (~3.7x faster on GPU)")
+    ap.add_argument("--tiles", type=int, default=1, help="detect in this many side-by-side tiles (wide panoramas: gegen.rig)")
     ap.add_argument("--retrack", action="store_true", help="re-run player tracking instead of using the cache")
     ap.add_argument("--detect-only", action="store_true", help="stop after detection + tracking (GPU machine)")
     ap.add_argument("--summary", action="store_true", help="write an AI match summary (needs ANTHROPIC_API_KEY)")
@@ -123,10 +124,10 @@ def main():
         meta = json.loads(meta_path.read_text())
     else:
         from .track import detect
-        dets, fps, motion = detect(a.video, stride=a.stride, resolution=a.resolution, weights=a.weights, fast=a.fast)
+        dets, fps, motion = detect(a.video, stride=a.stride, resolution=a.resolution, weights=a.weights, fast=a.fast, tiles=a.tiles)
         dets.to_parquet(det_path)
         np.save(a.out / "motion.npy", motion)
-        meta = {"fps": fps, "stride": a.stride, "video": str(a.video), "resolution": a.resolution, "weights": a.weights}
+        meta = {"fps": fps, "stride": a.stride, "video": str(a.video), "resolution": a.resolution, "weights": a.weights, "tiles": a.tiles}
         meta_path.write_text(json.dumps(meta))
     # older caches have no motion.npy: tracking then decodes the whole video again, so cache it too
     trk_path = a.out / "players_tracked.parquet"

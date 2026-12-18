@@ -500,6 +500,10 @@ def cam_at(t, cam_df, C):
     """Camera at times t: (camera model, parameters per time, unknown per time). Interpolated between the good
     camera samples (cost <= RELOC_COST); unknown where the nearest good samples either side are more than
     LOST_GAP_S apart, or outside the track."""
+    if "rig" in cam_df:   # two lenses on a mast (gegen.rig): one panorama, the same map for every frame
+        from .rig import Pano
+        t = np.asarray(t, float)
+        return Pano(C), np.zeros((len(t), 0)), np.zeros(len(t), bool)
     hom = "h0" in cam_df   # homography mode: no camera model, one homography per frame
     cam = HomographyCam() if hom else Camera(C)
     cols = [f"h{i}" for i in range(8)] if hom else ["rx", "ry", "rz", "f"] + (["v0"] if "v0" in cam_df else [])
@@ -521,6 +525,9 @@ def to_metres(t, u, v, cam_df, C):
     t = np.asarray(t, float)
     ut, inv = np.unique(t, return_inverse=True)
     cam, prm, bad = cam_at(ut, cam_df, C)
+    if hasattr(cam, "to_pitch"):   # panorama: not one homography
+        xy = cam.to_pitch(u, v)
+        return BEND(xy) if BEND is not None else xy
     Hinv = np.stack([np.linalg.inv(cam.H(p)) for p in prm])
     q = np.einsum("nij,nj->ni", Hinv[inv], np.c_[u, v, np.ones(len(u))])
     xy = q[:, :2] / q[:, 2:3]

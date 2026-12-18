@@ -33,6 +33,9 @@ def lines_metres():
 
 def project(prm, cam, ground):
     """Ground points (metres, through the camera) -> image px; NaN behind the camera."""
+    if not hasattr(cam, "H"):   # panorama (gegen.rig)
+        uv, ok = cam.project(prm, ground)
+        return np.where(ok[:, None], uv, np.nan)
     q = np.c_[ground, np.ones(len(ground))] @ cam.H(prm).T
     ok = q[:, 2] > 1e-6
     return np.where(ok[:, None], q[:, :2] / np.where(ok, q[:, 2], 1)[:, None], np.nan)
