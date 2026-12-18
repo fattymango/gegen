@@ -101,6 +101,25 @@ def frames(video, stride):
     cap.release()
 
 
+def prefetch(items, n=32):
+    """Run a generator in a thread, n items ahead: decoding and camera motion overlap with the GPU."""
+    import queue, threading
+    q, end = queue.Queue(n), object()
+
+    def fill():
+        try:
+            for x in items:
+                q.put(x)
+        except BaseException as e:   # surfaced in the consumer
+            q.put(e)
+        q.put(end)
+    threading.Thread(target=fill, daemon=True).start()
+    while (x := q.get()) is not end:
+        if isinstance(x, BaseException):
+            raise x
+        yield x
+
+
 def detect(video, stride=2, batch=4, person_min=0.2, ball_min=0.1, max_balls=5, resolution=None, weights=None, fast=False):
     """Store generously (low thresholds, all ball candidates, grass flag) so later stages can be tuned
     from the cache without re-running the GPU."""
@@ -152,8 +171,9 @@ def detect(video, stride=2, batch=4, person_min=0.2, ball_min=0.1, max_balls=5, 
                                  ground=on_ground(f, box[0], box[2], box[3], lo)))
         buf.clear()
 
-    for i, f in frames(video, stride):
-        motion.append(cmc.estimate(f))   # the camera follow BoT-SORT needs, so tracking never decodes the video again
+    # the camera follow BoT-SORT needs, so tracking never decodes the video again
+    for i, f, m in prefetch((i, f, cmc.estimate(f)) for i, f in frames(video, stride)):
+        motion.append(m)
         buf.append((i, f))
         if len(buf) == batch:
             flush()

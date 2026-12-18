@@ -74,3 +74,7 @@ def test_zone_passes_respect_attacking_direction():
     z = E.zone_passes(ev, df)
     assert z[0] == dict(final_third_entries=1, passes_into_box=1, progressive_passes=2)
     assert z[1] == dict(final_third_entries=0, passes_into_box=0, progressive_passes=0)
+
+from gegen.anysize import plausible
+assert plausible(105, 68) and plausible(108.1, 65) and plausible(40, 25) and plausible(25, 16)
+assert not plausible(195.4, 128.9) and not plausible(60, 70) and not plausible(15, 10)

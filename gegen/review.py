@@ -72,22 +72,29 @@ def review(run, out=None, t1=None):
     raw = run / "review_raw.mp4"
     writer = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), fps / step, (WIDTH, int(Hv * s)))
     by_frame = dict(tuple(df.groupby("frame")))
-    for fr in range(frames[0], frames[-1] + 1, step):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, fr) if fr == frames[0] else None
-        ok, f = cap.read()
-        for _ in range(step - 1):
-            cap.grab()
-        if not ok:
-            break
-        f = cv2.resize(f, None, fx=s, fy=s)
+    todo = range(frames[0], frames[-1] + 1, step)
+    if lines is not None:   # same camera the positions use (short losses bridged), for every frame at once
+        cam, prms, losts = P.cam_at(np.array(todo) / fps, cam_df, C)
+
+    def read():   # decoded and shrunk in a thread while the previous frame is drawn
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frames[0])
+        for fr in todo:
+            ok, f = cap.read()
+            for _ in range(step - 1):
+                cap.grab()
+            if not ok:
+                return
+            yield fr, cv2.resize(f, None, fx=s, fy=s)
+
+    from .track import prefetch
+    for n, (fr, f) in enumerate(prefetch(read(), 8)):
         t = fr / fps
         warn = []
         if lines is not None:
-            cam, prm, lost = P.cam_at([t], cam_df, C)   # same camera the positions use (short losses bridged)
-            if lost[0]:
+            if losts[n]:
                 warn.append("CAMERA LOST")
             else:
-                prm = prm[0]
+                prm = prms[n]
                 for l in lines:
                     px = project(prm, cam, l) * s
                     good = np.isfinite(px).all(1) & (np.abs(px) < 4 * WIDTH).all(1)
