@@ -646,3 +646,12 @@ main { max-width: 1312px; margin: 0 auto; padding: 24px 24px 64px; }
   .player.tactical-mode:not(.is-full) { display: flex; flex-direction: column; }
   .player.tactical-mode:not(.is-full) .player-top { position: static; order: -1; align-self: flex-end; margin: 6px 6px 0; }
 }
+
+/* tactical board over the Original / Review video: drag it to move, corner to resize, Board on/off at the top */
+.player-top { display: flex; gap: 6px; align-items: center; }
+.board-overlay { position: absolute; z-index: 3; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 18px rgba(0, 0, 0, .5);
+  cursor: grab; touch-action: none; user-select: none; }
+.board-overlay:active { cursor: grabbing; }
+.board-overlay .tactical, .board-overlay .tactical-msg { padding: 0; }
+.board-overlay .tactical-msg { aspect-ratio: auto; padding: 18px 8px; font-size: 12px; background: rgba(13, 13, 13, .8); }
+.board-overlay .pitch .surface { fill-opacity: .8; }
