@@ -56,6 +56,9 @@ KEEPER_FIX_TEAM = True    # also re-team coloured tracks living in the box their
 KEEPER_BOX_SHARE = 0.8   # a track living inside its own penalty area this much of the time is the keeper...
 KEEPER_DEEP_SHARE = 0.5  # ...if it is also the player nearest that goal line this often (attackers crowding the box at
                          # a corner live there too, but are not the deepest: they became extra "keepers", up to 7 at once)
+WHOLE_PITCH_PLAYERS = 19  # median players per frame from which the camera sees the whole pitch, not a follow-cam crop...
+WHOLE_BOX_SHARE = 0.4     # ...then a keeper may be out of his box more (sweeping): in it this share of his track
+WHOLE_DEEP_SHARE = 0.75   # ...as long as he is the deepest player this much of it
 
 
 def mark_keepers(df):
@@ -68,6 +71,8 @@ def mark_keepers(df):
     df["keeper"] = False   # every keeper must pass the place test: the colour/pass guess also picked corner takers
     p = df[(df.kind == "player") & df.px.notna()]
     lo, hi = p.groupby("frame").px.transform("min"), p.groupby("frame").px.transform("max")
+    # the whole pitch in view all match (two-lens rig): a keeper is seen even when he comes out of his box
+    whole = p.groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS if len(p) else False
     team_was = df.team.copy()
     for pid, g in p.groupby("id"):
         if len(g) < 50:
@@ -78,7 +83,8 @@ def mark_keepers(df):
                 continue
             inside = (np.abs(g.px - goal) <= P.MARK["box_d"]) & (np.abs(g.py - W / 2) <= P.MARK["box_w"] / 2)
             deep = (g.px <= lo[g.index]) if goal < P.L / 2 else (g.px >= hi[g.index])
-            if inside.mean() >= KEEPER_BOX_SHARE and deep.mean() >= KEEPER_DEEP_SHARE:
+            if (inside.mean() >= KEEPER_BOX_SHARE and deep.mean() >= KEEPER_DEEP_SHARE) or \
+                    (whole and inside.mean() >= WHOLE_BOX_SHARE and deep.mean() >= WHOLE_DEEP_SHARE):
                 m = (df.id == pid) & (df.kind == "player")
                 df.loc[m, "team"], df.loc[m, "keeper"] = team, True
                 break
@@ -131,7 +137,7 @@ def mark_officials(df):
         # to the officials' colour (yellow and black stripes vs a yellow referee) otherwise turns whole players into him.
         t0, t1 = g.t.min().values, g.t.max().values
         taken = []
-        for i in ref[np.argsort((d_off / d.min(1))[ref])]:
+        for i in ref[np.argsort((d_off / np.maximum(d.min(1), 1e-6))[ref])]:
             over = sum(max(0.0, min(t1[i], t1[j]) - max(t0[i], t0[j])) for j in taken)
             if over <= REF_OVERLAP * (t1[i] - t0[i]):
                 taken.append(i)
