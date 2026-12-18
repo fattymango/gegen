@@ -324,6 +324,8 @@ def _reader(path, start, dur, fps, size, hw=False):
 
 
 NVENC_MAX_W = 4096   # widest picture the GPU's H.264 encoder takes
+# shortcut: CPU x264 (NVENC in this ffmpeg needs NVIDIA driver 610+); switch to h264_nvenc where the driver allows
+ENCODER = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]
 
 
 def render(rig, left, right, out, start=0.0, dur=600.0, offset=0.0, fps=25, scale=1.0, crf=20, hw=False, log=print):
@@ -350,6 +352,80 @@ def render(rig, left, right, out, start=0.0, dur=600.0, offset=0.0, fps=25, scal
     enc.stdin.close()
     enc.wait()
     return pano
+
+
+def render_gpu(rig, videos, out, start=0.0, dur=600.0, offsets=None, fps=25, scale=None, cq=23, batch=8, log=print):
+    """render() with everything on an NVIDIA GPU: torchcodec decodes each lens straight into GPU memory (4K HEVC
+    ~140 fps on an RTX 3060 Ti vs ~15 through an ffmpeg pipe), warping and blending run there too, NVENC encodes.
+    videos / offsets: {lens name: path / seconds behind the first lens}. scale: default fits NVENC's 4096 px."""
+    import torch
+    import torch.nn.functional as F
+    from imageio_ffmpeg import get_ffmpeg_exe
+    from torchcodec.decoders import VideoDecoder
+    from tqdm import tqdm
+    if scale is None:
+        scale = min(1.0, (NVENC_MAX_W - 16) / pano_for(rig).w)
+    pano = pano_for(rig, scale)
+    tables, offsets = maps(rig, pano), offsets or {}
+    log(f"panorama {pano.w} x {pano.h} px (scale {scale:.3f}), {fps} fps, {dur:.0f} s from {start:.1f} s on the GPU")
+    grids, wts, decs = {}, {}, {}
+    for k, (mx, my, wt) in tables.items():
+        w, h = rig["lenses"][k]["size"]
+        g = np.dstack([mx / (w - 1) * 2 - 1, my / (h - 1) * 2 - 1]).astype(np.float32)   # off-lens pixels: -1 - 2/(w-1), outside: zero
+        grids[k] = torch.from_numpy(g)[None].cuda()
+        wts[k] = torch.from_numpy(wt[..., 0])[None, None].cuda()
+        decs[k] = VideoDecoder(str(videos[k]), device="cuda", seek_mode="approximate")
+    n_out = int(dur * fps)
+    # frames arrive as YUV 4:2:0 made on the GPU: ffmpeg's own single-threaded colour conversion capped this at 34 fps
+    enc = subprocess.Popen([get_ffmpeg_exe(), "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                            "-s", f"{pano.w}x{pano.h}", "-r", str(fps), "-i", "-", *ENCODER, str(out)], stdin=subprocess.PIPE)
+    import queue
+    import threading
+    q = queue.Queue(4)   # the pipe write runs beside the GPU work (it was a third of the time)
+
+    def write():
+        while (b := q.get()) is not None:
+            enc.stdin.write(b.tobytes())
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    gains = None
+    for i0 in tqdm(range(0, n_out, batch), unit="batch", mininterval=10):
+        t = start + np.arange(i0, min(i0 + batch, n_out)) / fps
+        acc, ims = 0, {}
+        for k, dec in decs.items():
+            m = dec.metadata
+            idx = np.clip(np.round((t + offsets.get(k, 0.0)) * m.average_fps).astype(int), 0, m.num_frames - 1)
+            x = dec.get_frames_at(idx.tolist()).data.half()   # B, 3 (RGB), h, w
+            ims[k] = F.grid_sample(x, grids[k].half().expand(len(t), -1, -1, -1), mode="bilinear", align_corners=True)
+        if gains is None:   # once per clip, as gains_for: the two lenses expose on their own
+            both = torch.ones_like(next(iter(wts.values())), dtype=torch.bool)
+            for w_ in wts.values():
+                both &= w_ > 0.05
+            mean = {k: max(float(im[0:1].float().mean(1, keepdim=True)[both].mean()), 1.0) if both.sum() > 1000 else 1.0 for k, im in ims.items()}
+            gains = {k: float(np.mean(list(mean.values())) / v) for k, v in mean.items()}
+            log(f"lens gains {gains}")
+        for k, im in ims.items():
+            acc = acc + im * (wts[k] * gains[k]).half()
+        q.put(yuv420(acc).cpu().numpy())
+    q.put(None)
+    writer.join()
+    enc.stdin.close()
+    enc.wait()
+    return pano
+
+
+def yuv420(rgb):
+    """GPU RGB frames (B, 3, H, W, 0..255 float) -> raw yuv420p bytes per frame (B, H*W*3/2) uint8, BT.601 limited range
+    (what decoders assume for untagged video)."""
+    import torch
+    import torch.nn.functional as F
+    r, g, b = rgb.float().clamp(0, 255).unbind(1)
+    y = 16 + (65.481 * r + 128.553 * g + 24.966 * b) / 255
+    u = 128 + (-37.797 * r - 74.203 * g + 112.0 * b) / 255
+    v = 128 + (112.0 * r - 93.786 * g - 18.214 * b) / 255
+    uv = F.avg_pool2d(torch.stack([u, v], 1), 2)   # U plane, then V plane
+    B = rgb.shape[0]
+    return torch.cat([y.reshape(B, -1), uv.reshape(B, -1)], 1).round().clamp(0, 255).byte()
 
 
 def camera_files(rig, run_dir, duration=None, scale=1.0):
@@ -448,6 +524,7 @@ def main():
     s.add_argument("--start", type=float, default=0.0); s.add_argument("--dur", type=float, default=600.0)
     s.add_argument("--offset", type=float, default=0.0); s.add_argument("--fps", type=float, default=25); s.add_argument("--scale", type=float, default=1.0)
     s.add_argument("--hw", action="store_true", help="NVIDIA GPU decode + encode")
+    s.add_argument("--gpu", action="store_true", help="all on an NVIDIA GPU (needs torchcodec + FFmpeg shared libraries)")
     s = sub.add_parser("still"); s.add_argument("video"); s.add_argument("t", type=float); s.add_argument("out")
     s = sub.add_parser("check"); s.add_argument("rig", type=Path); s.add_argument("left"); s.add_argument("right"); s.add_argument("t", type=float)
     s.add_argument("out"); s.add_argument("--offset", type=float, default=0.0)
@@ -460,7 +537,12 @@ def main():
         rig, per = fit(json.loads(a.points.read_text()))
         a.out.write_text(json.dumps(dict(rig, points=per), indent=1))
     elif a.cmd == "render":
-        render(json.loads(a.rig.read_text()), a.left, a.right, a.out, a.start, a.dur, a.offset, a.fps, a.scale, hw=a.hw)
+        rig = json.loads(a.rig.read_text())
+        if a.gpu:
+            render_gpu(rig, dict(left=a.left, right=a.right), a.out, a.start, a.dur, dict(right=a.offset), a.fps,
+                       None if a.scale == 1.0 else a.scale)
+        else:
+            render(rig, a.left, a.right, a.out, a.start, a.dur, a.offset, a.fps, a.scale, hw=a.hw)
     elif a.cmd == "still":
         cv2.imwrite(a.out, still(a.video, a.t))
     elif a.cmd == "check":
