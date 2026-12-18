@@ -266,11 +266,19 @@ def auto_landmarks(video, players, log=print, device="cuda:0"):
                   pitch=[round(float(q[0]), 1), round(float(q[1]), 1)], camera_height_m=round(abs(best["C"][2]) * s, 1),
                   marks={k: round(v, 2) for k, v in marks.items()})
     log(f"any-size: {report}")
+    if not plausible(q[0], q[1]):   # a wrong scale: following the camera on it took ~2.5x real time for nothing
+        report["reason"] = f"the measured pitch ({q[0]:.0f} x {q[1]:.0f} m) is not a real pitch size"
+        return None, report
     lm = landmarks_from(best, s, size)
     if not lm:
         report["reason"] = "no frame showed enough of the pitch"
         return None, report
     return dict(pitch=f"{q[0]:.1f}x{q[1]:.1f}", marks=marks, auto="any-size", frames=lm), report
+
+
+def plausible(L, W):
+    """Any real pitch, 5-a-side to the largest 11-a-side (120 x 90 m), with some slack for measuring error."""
+    return 20 <= L <= 125 and 12 <= W <= 95 and W <= L
 
 
 def _prior_marks(L, W):
