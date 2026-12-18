@@ -69,7 +69,7 @@ def _dino():
     import torch
     from transformers import AutoModel
     m = AutoModel.from_pretrained("facebook/dinov2-small").eval()
-    return m.to("cuda").half() if torch.cuda.is_available() else m   # GPU: the slow part of this stage, ~20x faster
+    return m.to("cuda") if torch.cuda.is_available() else m   # GPU: this stage 495 -> 205 s on 10 min (RTX 3060 Ti)
 
 
 def fingerprints(ims, m, batch=64):
