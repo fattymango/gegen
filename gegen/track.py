@@ -138,6 +138,7 @@ def merge_tiles(parts, cuts, nms=0.5, edge=3):
         xy[:, [0, 2]] += x0
         d = d[~cut]
         d.xyxy = xy[~cut]
+        d.metadata = {}   # rfdetr attaches each tile's own image: merge() refuses differing metadata
         keep.append(d)
     return sv.Detections.merge(keep).with_nms(threshold=nms, class_agnostic=False)
 

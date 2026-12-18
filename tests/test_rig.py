@@ -107,6 +107,7 @@ d0 = sv.Detections(xyxy=np.array([[whole[0], 500, whole[2], 580], [a1 - a0 - 20,
                    confidence=np.array([0.9, 0.8]), class_id=np.array([1, 1]))
 d1 = sv.Detections(xyxy=np.array([[whole[0] - b0, 500, whole[2] - b0, 580], [a1 - b0 - 20, 300, a1 - b0 + 25, 380]], float),
                    confidence=np.array([0.85, 0.8]), class_id=np.array([1, 1]))
+d0.metadata, d1.metadata = dict(source_image=np.zeros(3)), dict(source_image=np.ones(3))   # as rfdetr returns them
 m = merge_tiles([(a0, a1, d0), (b0, b1, d1)], {a1, b0})
 assert len(m) == 2, m.xyxy
 assert any(abs(r[2] - (a1 + 25)) < 1e-6 for r in m.xyxy)   # the seam player is the whole box from tile 1
