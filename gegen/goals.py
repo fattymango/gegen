@@ -119,17 +119,26 @@ SPOT_SPLIT_M = 8.0     # ...with the two teams' medians this far apart along the
                        # never stood still (youth teams walk back): found Rangers' 5:12 goal, missed by the formation test
 
 
+SPOT_OWN_SHARE = 0.45  # ...and at least this share of each team's outfield players in its own half (real kickoffs:
+                       # 0.54+; a ball rolling over the spot in open play: 0.25, 0.40 on the two-lens match)
+
+
 def ball_on_spot(df):
     """Kickoffs seen from the ball: it rests on the centre spot while the teams stand in opposite halves."""
     from .pitch import L, W
     b = real_balls(df).sort_values("t")
     b = b[np.hypot(b.px - L / 2, b.py - W / 2) < SPOT_BALL_M]
     p = df[(df.kind == "player") & (df.team >= 0) & ~df.keeper & df.px.notna()]
+    sides = own_goals(df) if len(b) else None
     out = []
     for _, e in b.groupby((b.t.diff() > 5.0).cumsum()):
         t0, t1 = e.t.min(), e.t.max()
-        med = p[(p.t >= t0) & (p.t <= t1)].groupby("team").px.median()
-        if t1 - t0 >= SPOT_BALL_S and len(med) == 2 and abs(med.iloc[0] - med.iloc[1]) >= SPOT_SPLIT_M:
+        g = p[(p.t >= t0 - 1) & (p.t <= t1)]
+        med = g.groupby("team").px.median()
+        own = sides(t0)
+        share = [((g[g.team == tm].px < L / 2) == (own.get(tm, 0.0) < L / 2)).mean() for tm in (0, 1)]
+        if (t1 - t0 >= SPOT_BALL_S and len(med) == 2 and abs(med.iloc[0] - med.iloc[1]) >= SPOT_SPLIT_M
+                and min(share) >= SPOT_OWN_SHARE):
             out.append(dict(t0=float(t0), t1=float(t1), lookback=SPOT_LOOKBACK_S))
     return out
 
@@ -142,6 +151,7 @@ RESTART_SLACK_S = 1.0  # kickoff end is found from smoothed motion, so play may 
 ATTACK_S = 30       # the scoring team's attack: longest same-team run of touches in this window before the goal
 
 
+GOAL_LINE_M = 2.0      # a ball this close to a goal line is in that goal's mouth whatever the ball path did
 GOAL_VISIT_GAP_S = 1.0  # ball out of the goal mouth this long = a new visit; the goal is the start of the last visit
                         # (was 5 s: the visit then began at the shot before, Sunday/Rangers goals 6-7 s early)
 JUMP_M = 25.0       # the ball path moved this far in one step into the goal mouth: it switched to another object
@@ -192,7 +202,8 @@ def goals(kicks, segs, df, cam_C=None):
         t_goal = a.index.max()
         goal_side = None
         if pitch:   # a goal puts the ball in a goal mouth: no ball in a goal -> a stoppage, not a goal
-            g = in_goal[(in_goal.t >= k["t0"] - look) & (in_goal.t <= k["t0"])]
+            after = out[-1]["restart_t"] if out else -np.inf   # ...after the last goal's restart (a long stoppage then
+            g = in_goal[(in_goal.t >= max(k["t0"] - look, after)) & (in_goal.t <= k["t0"])]   # found that goal again)
             if g.empty:
                 continue
             ep_id = (g.t.diff().fillna(0) > GOAL_VISIT_GAP_S).cumsum()
@@ -200,7 +211,12 @@ def goals(kicks, segs, df, cam_C=None):
             # the last visit before the kickoff (earlier ones can be near-misses), skipping visits the path jumped
             # into (a spare ball by the goal line picked up while the real ball is out of view)
             real = [e for e in eps if not _jumped_in(b, e)]
-            episode = (real or eps)[-1]
+            # only jumped-in visits: something else ball-like, unless the ball sits on the goal line itself (a ball
+            # 5-10 m behind the net during a substitution "scored" on the two-lens match)
+            line = [e for e in eps if (np.minimum(e.px.abs(), (e.px - L).abs()) <= GOAL_LINE_M).any()]
+            if not real and not line:
+                continue
+            episode = (real or line)[-1]
             t_goal = float(episode.t.iloc[0])
             goal_side = 0.0 if episode.px.median() < L / 2 else L
         w = [s for s in segs if t_goal - ATTACK_S <= s["t1"] <= t_goal + 2]
