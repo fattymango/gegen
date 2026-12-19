@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { api, clock, SHARE, type Match } from './api'
 import type { Player } from './api'
 import TacticalView, { DEFAULT_OPTIONS, type TacticalOptions } from './TacticalView'
+import { L, W } from './Pitch'
 import { useDrawing } from './Draw'
 import ShotPrompt from './ShotPrompt'
 import VideoTagger from './VideoTagger'
@@ -27,6 +28,47 @@ const I = {
   full: 'M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4', exit: 'M6 2v4H2M10 2v4h4M6 14v-4H2M10 14v-4h4',
 }
 
+type Box = { x: number; y: number; w: number }
+
+/** A small window over the player the user can drag and resize, kept per browser (localStorage key).
+ * aspect = width / height; place = where it sits until first moved; onClick = a plain click (no drag) on it. */
+function useFloat(key: string, player: RefObject<HTMLDivElement | null>, aspect: number,
+                  place: (bw: number, bh: number, w: number, h: number) => { x: number; y: number }, onClick?: () => void) {
+  const [saved, setSaved] = useState<Box | null>(() => {
+    try { return JSON.parse(localStorage.getItem(key) ?? 'null') } catch { return null }
+  })
+  const drag = useRef<{ mode: 'move' | 'size'; px: number; py: number; x: number; y: number; w: number; moved: boolean; to?: Box } | null>(null)
+  const bw = player.current?.clientWidth ?? 960, bh = player.current?.clientHeight ?? 540
+  const w0 = saved?.w ?? Math.max(180, bw * 0.26)
+  const b0 = saved ?? { ...place(bw, bh, w0, w0 / aspect), w: w0 }
+  const w = Math.min(Math.max(b0.w, 160), bw * 0.8), h = w / aspect
+  const x = Math.min(Math.max(b0.x, 0), Math.max(0, bw - w)), y = Math.min(Math.max(b0.y, 0), Math.max(0, bh - h))
+  const start = (mode: 'move' | 'size') => (e: React.PointerEvent<HTMLElement>) => {
+    e.stopPropagation()
+    if (mode === 'size') e.currentTarget.setPointerCapture(e.pointerId)
+    drag.current = { mode, px: e.clientX, py: e.clientY, x, y, w, moved: false }
+  }
+  const move = (e: React.PointerEvent<HTMLElement>) => {
+    const g = drag.current
+    if (!g) return
+    const dx = e.clientX - g.px, dy = e.clientY - g.py
+    if (!g.moved && Math.abs(dx) + Math.abs(dy) > 4) {   // a drag, not a click: from now on the window follows the pointer
+      g.moved = true
+      e.currentTarget.setPointerCapture(e.pointerId)
+    }
+    g.to = g.mode === 'move' ? { x: g.x + dx, y: g.y + dy, w: g.w } : { x: g.x, y: g.y, w: g.w + dx }
+    setSaved(g.to)
+  }
+  const end = () => {
+    const g = drag.current
+    drag.current = null
+    if (!g) return
+    if (g.moved && g.to && w > 0) localStorage.setItem(key, JSON.stringify(g.to))   // never keep a size taken while the player had none
+    else if (g.mode === 'move') onClick?.()
+  }
+  return { x, y, w, h, start, move, end }
+}
+
 const isTyping = (el: EventTarget | null) => el instanceof HTMLElement && !!el.closest('input, select, textarea, dialog[open]')
 
 export default function VideoPlayer({ match: m, media, setMedia, video, onChanged, onPick }: Props) {
@@ -36,14 +78,14 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
   if (!tactical) lastSource.current = media
   const source = lastSource.current
   const [opts, setOpts] = useState<TacticalOptions>(DEFAULT_OPTIONS)
-  const [pip, setPip] = useState(true)
+  const [pipOn, setPipOn] = useState(true)
   const [draw, setDraw] = useState(() => !matchMedia('(max-width: 640px)').matches)   // off on phones: the tools take half the screen
   const drawing = useDrawing(m.id, m.duration_min * 60)
-  // the picture-in-picture video on the tactical board: drag to move, corner to resize (px in the player box)
-  const [pipBox, setPipBox] = useState<{ x: number; y: number; w: number } | null>(() => {
-    try { return JSON.parse(localStorage.getItem('pipBox') ?? 'null') } catch { return null }
-  })
-  const pipDrag = useRef<{ mode: 'move' | 'size'; px: number; py: number; x: number; y: number; w: number; moved: boolean } | null>(null)
+  // the tactical board laid over the Original / Review video (needs tracking data); on or off is kept per browser
+  const canBoard = m.media.includes('tactical')
+  const [board, setBoard] = useState(() => localStorage.getItem('boardOverlay') === 'on')
+  const showBoard = board && canBoard && !tactical
+  const setBoardOn = (on: boolean) => { setBoard(on); localStorage.setItem('boardOverlay', on ? 'on' : 'off') }
   // switching Original / Annotated remounts the <video>: carry the moment and play state across
   const carry = useRef<{ t: number; play: boolean } | null>(null)
   const switchTo = (k: string) => {
@@ -52,6 +94,15 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
     setMedia(k)
   }
   const box = useRef<HTMLDivElement>(null)
+  // the floating windows are placed in px of the player box: lay them out again whenever it changes size
+  const [, relayout] = useState(0)
+  useEffect(() => {
+    const el = box.current
+    if (!el) return
+    const ro = new ResizeObserver(() => relayout(n => n + 1))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
   const bar = useRef<HTMLDivElement>(null)
   const [playing, setPlaying] = useState(false)
   const [t, setT] = useState(0)
@@ -141,28 +192,9 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
     if (s) { video.current?.pause(); setPromptId(s.id) }
   }
   const resume = () => { setPromptId(null); video.current?.play() }
-  const bw = box.current?.clientWidth ?? 960, bh = box.current?.clientHeight ?? 540
-  const pip0 = pipBox ?? (() => { const w = Math.max(180, bw * 0.26); return { x: bw - w - 14, y: bh - w * 9 / 16 - 84, w } })()
-  const pw = Math.min(Math.max(pip0.w, 160), bw * 0.8), ph = pw * 9 / 16
-  const px = Math.min(Math.max(pip0.x, 0), Math.max(0, bw - pw)), py = Math.min(Math.max(pip0.y, 0), Math.max(0, bh - ph))
-  const pipStart = (mode: 'move' | 'size') => (e: React.PointerEvent<HTMLElement>) => {
-    e.stopPropagation(); e.currentTarget.setPointerCapture(e.pointerId)
-    pipDrag.current = { mode, px: e.clientX, py: e.clientY, x: px, y: py, w: pw, moved: false }
-  }
-  const pipMove = (e: React.PointerEvent) => {
-    const g = pipDrag.current
-    if (!g) return
-    const dx = e.clientX - g.px, dy = e.clientY - g.py
-    if (Math.abs(dx) + Math.abs(dy) > 4) g.moved = true
-    setPipBox(g.mode === 'move' ? { x: g.x + dx, y: g.y + dy, w: g.w } : { x: g.x, y: g.y, w: g.w + dx })
-  }
-  const pipEnd = () => {
-    const g = pipDrag.current
-    pipDrag.current = null
-    if (!g) return
-    if (g.moved) localStorage.setItem('pipBox', JSON.stringify({ x: px, y: py, w: pw }))
-    else if (g.mode === 'move') switchTo(source)   // a plain click on the small video goes back to it
-  }
+  // the video on the tactical board, and the board over the video: drag to move, corner to resize (px in the player box)
+  const pip = useFloat('pipBox', box, 16 / 9, (bw, bh, w, h) => ({ x: bw - w - 14, y: bh - h - 84 }), () => switchTo(source))
+  const brd = useFloat('boardBox', box, (L + 4) / (W + 4), (_bw, bh, _w, h) => ({ x: 14, y: bh - h - 84 }))
   const setAsk = (on: boolean) => { setAsking(on); localStorage.setItem('askShots', on ? 'on' : 'off') }
 
   return (
@@ -170,11 +202,11 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
          onMouseLeave={() => setHover(null)}>
       {tactical && <TacticalView match={m} video={video} options={opts} onPick={onPick} drawing={drawing} draw={draw} />}
       <video ref={video} key={source} src={api.video(m.id, source)} preload="metadata" playsInline
-             className={tactical ? (pip ? 'pip' : 'pip hidden') : undefined}
-             style={tactical ? { left: px, top: py, width: pw, height: ph, right: 'auto', bottom: 'auto' } : undefined}
+             className={tactical ? (pipOn ? 'pip' : 'pip hidden') : undefined}
+             style={tactical ? { left: pip.x, top: pip.y, width: pip.w, height: pip.h, right: 'auto', bottom: 'auto' } : undefined}
              onClick={tactical ? undefined : toggle} onDoubleClick={tactical ? undefined : fullscreen}
-             onPointerDown={tactical ? pipStart('move') : undefined} onPointerMove={tactical ? pipMove : undefined}
-             onPointerUp={tactical ? pipEnd : undefined}
+             onPointerDown={tactical ? pip.start('move') : undefined} onPointerMove={tactical ? pip.move : undefined}
+             onPointerUp={tactical ? pip.end : undefined}
              title={tactical ? 'Drag to move · corner to resize · click to go back to the video' : undefined}
              onPlay={() => { setPlaying(true); wake() }} onPause={() => setPlaying(false)}
              onTimeUpdate={e => { setT(e.currentTarget.currentTime); checkPrompt(e.currentTarget.currentTime) }}
@@ -184,9 +216,19 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
                if (carry.current) { el.currentTime = carry.current.t; if (carry.current.play) el.play(); carry.current = null }
              }} />
 
-      {tactical && pip && (
-        <span className="pip-resize" style={{ left: px + pw - 18, top: py + ph - 18 }} title="Drag to resize"
-              onPointerDown={pipStart('size')} onPointerMove={pipMove} onPointerUp={pipEnd} aria-hidden />
+      {tactical && pipOn && (
+        <span className="pip-resize" style={{ left: pip.x + pip.w - 18, top: pip.y + pip.h - 18 }} title="Drag to resize"
+              onPointerDown={pip.start('size')} onPointerMove={pip.move} onPointerUp={pip.end} aria-hidden />
+      )}
+
+      {showBoard && (
+        <div className="board-overlay" style={{ left: brd.x, top: brd.y, width: brd.w }}
+             onPointerDown={brd.start('move')} onPointerMove={brd.move} onPointerUp={brd.end}
+             title="Drag to move · corner to resize · Board off at the top to hide">
+          <TacticalView match={m} video={video} options={opts} onPick={onPick} drawing={drawing} />
+          <span className="pip-resize" style={{ right: 0, bottom: 0 }} title="Drag to resize"
+                onPointerDown={brd.start('size')} onPointerMove={brd.move} onPointerUp={brd.end} aria-hidden />
+        </div>
       )}
 
       {tactical && (
@@ -211,7 +253,7 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
             <button key={k} className="chip" aria-pressed={opts[k]} onClick={() => setOpts(o => ({ ...o, [k]: !o[k] }))}>{label}</button>
           ))}
           </>}
-          <button className="chip" aria-pressed={pip} onClick={() => setPip(x => !x)}>Video</button>
+          <button className="chip" aria-pressed={pipOn} onClick={() => setPipOn(x => !x)}>Video</button>
           <button className="chip draw-chip" aria-pressed={draw} onClick={() => setDraw(x => !x)} title="Draw on the board to explain a moment">✎ Draw</button>
           <button className="chip" aria-pressed={drawing.show} onClick={() => drawing.setShow(!drawing.show)}
                   title="Show saved drawings when the video reaches them">Drawings {drawing.show ? 'on' : 'off'}{drawing.scenes.length ? ` · ${drawing.scenes.length}` : ''}</button>
@@ -226,6 +268,10 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
         <div className="seg dark" role="tablist" aria-label="Video version">
           {m.media.map(k => <button key={k} role="tab" aria-selected={media === k} onClick={() => switchTo(k)}>{k[0].toUpperCase() + k.slice(1)}</button>)}
         </div>
+        {canBoard && !tactical && (
+          <button className="chip board-chip" aria-pressed={board} onClick={() => setBoardOn(!board)}
+                  title="Show the tactical board over the video">Board {board ? 'on' : 'off'}</button>
+        )}
       </div>
 
       {!SHARE && <VideoTagger match={m} video={video} onChanged={onChanged} onOpen={setTagging} />}
