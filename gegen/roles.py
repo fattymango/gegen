@@ -106,6 +106,38 @@ OFFICIAL_RATIO = 0.7     # a shirt this much closer to the linesmen's colour tha
 REF_OVERLAP = 0.1        # ...but there is one referee: a track overlapping a more referee-like one for longer than this share is a player
 
 
+REF_ODD = 25.0     # Lab units: a shirt this far from the kit of the team it was put in is unusual for that team...
+REF_SAME = 18.0    # ...referee pieces are alike each other within this...
+REF_COVER = 0.3    # ...never two at once, and together cover this share of the match
+
+
+def whole_pitch_officials(p, shirt, team, n, on_line, kits):
+    """Officials when the whole pitch is seen all match (two-lens rig). Anyone living on a touchline is not a player,
+    whatever the colour (linesmen, coaches and subs standing at the line: players visit it, they don't live there).
+    The referee is the one person whose shirt is unusual for the team he was put in, the same in every piece, and
+    never there twice at once: of the candidates' colours, the one whose alike, non-overlapping pieces cover most of
+    the match (at least REF_COVER). No linesmen needed to learn his colour (none may be seen, or none in yellow)."""
+    lines = shirt.index[(n.values >= LINESMAN_MIN_ROWS) & (on_line.values >= LINESMAN_SHARE)]
+    g = p.groupby("id")
+    t0, t1 = g.t.min().reindex(shirt.index), g.t.max().reindex(shirt.index)
+    own = np.array([np.linalg.norm(shirt.loc[i].values - kits.loc[team[i]].values) if team[i] in kits.index else np.inf
+                    for i in shirt.index])
+    cand = shirt.index[(own > REF_ODD) & (n.values >= 30) & ~shirt.index.isin(lines)]
+    best, best_cover = [], 0.0
+    for seed in cand:
+        alike = [i for i in cand if np.linalg.norm(shirt.loc[i].values - shirt.loc[seed].values) < REF_SAME]
+        taken = []
+        for i in sorted(alike, key=lambda i: -n[i]):
+            if all(min(t1[i], t1[j]) - max(t0[i], t0[j]) <= REF_OVERLAP * (t1[i] - t0[i]) for j in taken):
+                taken.append(i)
+        cover = sum(t1[i] - t0[i] for i in taken)
+        if cover > best_cover:
+            best, best_cover = taken, cover
+    span = p.t.max() - p.t.min()
+    ref = best if span > 0 and best_cover >= REF_COVER * span else []
+    return list(lines) + list(ref)
+
+
 def mark_officials(df):
     """Referee and linesmen get no team (official = True). Linesmen by place: long tracks living on a touchline whose
     shirt is not clearly a team's. Then anyone (but a keeper) wearing the linesmen's colour: the referee."""
@@ -127,6 +159,11 @@ def mark_officials(df):
     other = np.where(team.values >= 0, d[np.arange(len(d)), 1 - team.clip(lower=0).values], np.inf)
     clearly_team = own < OWN_KIT_RATIO * other
     on_line = ((p.py < LINESMAN_M) | (p.py > W - LINESMAN_M)).groupby(p.id).mean().reindex(shirt.index)
+    if p.groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS:   # whole pitch in view all match (gegen.rig)
+        ids = whole_pitch_officials(p, shirt, team, n, on_line, kits)
+        m = df.id.isin(ids) & (df.kind == "player") & ~df.keeper
+        df.loc[m, "team"], df.loc[m, "official"] = -1, True
+        return df
     lines = (n.values >= LINESMAN_MIN_ROWS) & (on_line.values >= LINESMAN_SHARE) & ~clearly_team
     official = lines.copy()
     if lines.any():
