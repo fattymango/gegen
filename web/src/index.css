@@ -657,3 +657,12 @@ main { max-width: 1312px; margin: 0 auto; padding: 24px 24px 64px; }
 .board-overlay .tactical, .board-overlay .tactical-msg { padding: 0; }
 .board-overlay .tactical-msg { aspect-ratio: auto; padding: 18px 8px; font-size: 12px; background: rgba(13, 13, 13, .8); }
 .board-overlay .pitch .surface { fill-opacity: .8; }
+
+/* upload: one video or two lenses */
+.dz-mode { display: flex; gap: 6px; margin-bottom: 12px; }
+.dz-mode button { background: transparent; border: 1px solid var(--border); color: var(--ink-2); padding: 4px 10px; border-radius: 999px; font-size: 12px; cursor: pointer; }
+.dz-mode button.on { background: var(--ink); color: var(--page); border-color: transparent; }
+.dz-form.rig { grid-template-columns: 1fr 1fr; align-items: start; }
+.dz-form.rig .span { grid-column: 1 / -1; margin: 0; }
+.dz-form.rig .dz-actions { grid-column: 1 / -1; justify-content: flex-end; }
+@media (max-width: 900px) { .dz-form.rig { grid-template-columns: 1fr; } }

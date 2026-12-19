@@ -957,6 +957,69 @@ async def upload(request: Request, filename: str = Query(..., max_length=200), t
     return job
 
 
+class RigUpload(BaseModel):
+    left: list[str] = Field(min_length=1, max_length=20)
+    right: list[str] = Field(min_length=1, max_length=20)
+    title: str | None = Field(None, max_length=120)
+    played_on: str | None = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+@app.post("/api/uploads/rig")
+def new_rig_upload(body: RigUpload):
+    """A two-lens match: names its files (each lens's in recording order); each is then sent to its slot."""
+    from . import process as PR
+    try:
+        return PR.new_rig_job(dict(left=body.left, right=body.right), body.title, body.played_on)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.put("/api/uploads/{job_id}/{lens}/{index}")
+async def rig_upload_file(job_id: str, lens: Literal["left", "right"], index: int, request: Request):
+    """One lens file of a two-lens match, as the raw request body (streamed to disk)."""
+    from . import process as PR
+    job = _job(job_id)
+    if job.get("kind") != "rig" or job["state"] != "uploading":
+        raise HTTPException(409, "this match isn't waiting for files")
+    if not 0 <= index < len(job["lenses"][lens]):
+        raise HTTPException(404, "no such file slot")
+    slot = job["lenses"][lens][index]
+    dest = db.ROOT / slot["path"]
+    size = 0
+    try:
+        with open(dest, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+                size += len(chunk)
+    except Exception:   # the browser went away mid-upload
+        dest.unlink(missing_ok=True)
+        raise
+    if size == 0:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400, "the file was empty")
+    job = _job(job_id)   # re-read: other files may have arrived meanwhile
+    job["lenses"][lens][index].update(size=size, done=True)
+    job["size"] = sum(f["size"] for k in job["lenses"] for f in job["lenses"][k])
+    PR.save(job)
+    return job
+
+
+@app.post("/api/uploads/{job_id}/start")
+def rig_upload_start(job_id: str):
+    """All lens files are in: queue the match."""
+    from . import process as PR
+    job = _job(job_id)
+    if job.get("kind") != "rig" or job["state"] != "uploading":
+        raise HTTPException(409, "this match isn't waiting to start")
+    missing = [f["name"] for k in job["lenses"] for f in job["lenses"][k] if not f["done"]]
+    if missing:
+        raise HTTPException(400, f"still missing: {', '.join(missing)}")
+    job.update(state="queued", message="Waiting to start")
+    PR.save(job)
+    PR.ensure_worker()
+    return job
+
+
 @app.get("/api/jobs")
 def jobs():
     from . import process as PR

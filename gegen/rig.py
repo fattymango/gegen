@@ -358,9 +358,13 @@ def stitcher(rig, videos, scale=None, offsets=None, log=print):
     """GPU stitching for render_gpu and gegen.onepass: torchcodec decodes each lens straight into GPU memory (4K HEVC
     ~140 fps on an RTX 3060 Ti vs ~15 through an ffmpeg pipe), warping and blending run there too.
     Returns (pano, stitch): stitch(times in seconds on the first lens's clock) -> GPU frames (B, 3, H, W) RGB 0..255
-    half. videos / offsets: {lens name: path / seconds behind the first lens}. scale: default fits NVENC's 4096 px."""
+    half. videos / offsets: {lens name: path, or the paths of one recording split in files / seconds behind the first
+    lens}. scale: default fits NVENC's 4096 px."""
+    import os
     import torch
     import torch.nn.functional as F
+    if os.name == "nt" and os.environ.get("GEGEN_FFMPEG_DLLS"):   # torchcodec needs FFmpeg's shared libraries on Windows
+        os.add_dll_directory(os.environ["GEGEN_FFMPEG_DLLS"])
     from torchcodec.decoders import VideoDecoder
     if scale is None:
         scale = min(1.0, (NVENC_MAX_W - 16) / pano_for(rig).w)
@@ -373,16 +377,31 @@ def stitcher(rig, videos, scale=None, offsets=None, log=print):
         g = np.dstack([mx / (w - 1) * 2 - 1, my / (h - 1) * 2 - 1]).astype(np.float32)   # off-lens pixels: -1 - 2/(w-1), outside: zero
         grids[k] = torch.from_numpy(g)[None].cuda().half()
         wts[k] = torch.from_numpy(wt[..., 0])[None, None].cuda()
-        decs[k] = VideoDecoder(str(videos[k]), device="cuda", seek_mode="approximate")
+        paths = videos[k] if isinstance(videos[k], (list, tuple)) else [videos[k]]   # a lens may be several files in a row
+        decs[k] = [VideoDecoder(str(p), device="cuda", seek_mode="approximate") for p in paths]
     gains = {}
+
+    def frames_at(parts, idx):
+        """Frames idx (counted over the files one after another) of one lens."""
+        ends = np.cumsum([d.metadata.num_frames for d in parts])
+        idx = np.clip(idx, 0, ends[-1] - 1)
+        which = np.searchsorted(ends, idx, side="right")
+        out = [None] * len(idx)
+        for f in np.unique(which):
+            sel = np.flatnonzero(which == f)
+            local = idx[sel] - (ends[f - 1] if f else 0)
+            got = parts[f].get_frames_at(local.tolist()).data
+            for j, x in zip(sel, got):
+                out[j] = x
+        return torch.stack(out)
 
     def stitch(t):
         t = np.asarray(t, float)
         acc, ims = 0, {}
-        for k, dec in decs.items():
-            m = dec.metadata
-            idx = np.clip(np.round((t + offsets.get(k, 0.0)) * m.average_fps).astype(int), 0, m.num_frames - 1)
-            x = dec.get_frames_at(idx.tolist()).data.half()   # B, 3 (RGB), h, w
+        for k, parts in decs.items():
+            fps = parts[0].metadata.average_fps
+            idx = np.round((t + offsets.get(k, 0.0)) * fps).astype(int)
+            x = frames_at(parts, idx).half()   # B, 3 (RGB), h, w
             ims[k] = F.grid_sample(x, grids[k].expand(len(t), -1, -1, -1), mode="bilinear", align_corners=True)
         if not gains:   # once per clip, as gains_for: the two lenses expose on their own
             both = torch.ones_like(next(iter(wts.values())), dtype=torch.bool)

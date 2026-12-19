@@ -3,7 +3,8 @@ while the panorama video is encoded beside, instead of render_gpu -> gegen.run d
 wrote the panorama and then decoded it twice more. Writes the caches gegen.run picks up (detections.parquet,
 meta.json, ball_ / shirts_ / people_motion.parquet), so `gegen.run PANO --out RUN` goes on from tracking.
 
-usage: python -m gegen.onepass RIG.json LEFT RIGHT RUN_DIR --pano PANO.mp4 --start S --dur D --offset RIGHT_BEHIND_S
+usage: python -m gegen.onepass RIG.json RUN_DIR --left L1 [L2..] --right R1 [R2..] --pano PANO.mp4 --start S --dur D
+                              --offset RIGHT_BEHIND_S
 """
 import argparse
 import json
@@ -203,9 +204,9 @@ def run(rig, videos, out_dir, pano_out=None, start=0.0, dur=60.0, offsets=None, 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("rig", type=Path)
-    ap.add_argument("left", type=Path)
-    ap.add_argument("right", type=Path)
     ap.add_argument("out", type=Path)
+    ap.add_argument("--left", type=Path, nargs="+", required=True, help="the left lens's file(s), in recording order")
+    ap.add_argument("--right", type=Path, nargs="+", required=True, help="the right lens's file(s), in recording order")
     ap.add_argument("--pano", type=Path, default=None, help="also write the panorama video here")
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--dur", type=float, default=60.0)

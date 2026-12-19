@@ -34,7 +34,23 @@ STAGES = [
     ("review", "Drawing the review video", "Drawing what Gegen saw onto the video so you can check it.", 0.07),
     ("import", "Adding the match to your library", "Saving the stats, players and shots.", 0.01),
 ]
+# two lenses on one mast (gegen.rig): the pitch is found first, then one GPU pass stitches, detects and runs the
+# background pass (gegen.onepass)
+RIG_STAGES = [
+    ("check", "Checking the videos", "Reading both lenses' files: length, resolution and frame rate.", 0.01),
+    ("sync", "Lining up the two lenses", "Matching the two cameras by their sound, to the frame.", 0.01),
+    ("pitch", "Mapping the pitch", "Fitting the pitch lines on both lenses. The cameras never move, so this is done once.", 0.03),
+    ("detect", "Finding players and the ball", "Joining both lenses into one view and finding players and the ball in it. This is the longest step.", 0.72),
+    ("stats", "Working out the match", "Following each player, teams, possession, passes, shots and goals.", 0.07),
+    ("people", "Placing players on the tactical board", "Recognising the same player across the match and placing them on the board.", 0.08),
+    ("review", "Drawing the review video", "Drawing what Gegen saw onto the video so you can check it.", 0.07),
+    ("import", "Adding the match to your library", "Saving the stats, players and shots.", 0.01),
+]
 STAGE_KEYS = [s[0] for s in STAGES]
+LENSES = ("left", "right")
+RIGS = db.ROOT / "data" / "rigs"      # grounds seen before (gegen.rigauto starts from these)
+RIG_WARM_S = 22.0                     # the GPU pass starts this far into the overlap: its background pass warms up before
+RIG_STAGE_LIST = {k: (l, d, w) for k, l, d, w in RIG_STAGES}
 # seconds of work per second of video, for stages that report nothing themselves (rough, CPU laptop)
 EST_PER_VIDEO_S = {"pitch": 1.2, "stats": 0.15, "people": 0.5, "review": 0.4, "import": 0.02}
 
@@ -104,7 +120,8 @@ def all_jobs():
         if job.get("state") == "running" and not alive(job.get("worker_pid")):   # the worker died (reboot, crash)
             job.update(state="failed", error="Processing stopped unexpectedly. Retry to start again.")
             save(job)
-        elif job.get("state") == "uploading" and time.time() - job["created"] > 3600:   # the browser went away mid-upload
+        elif job.get("state") == "uploading" and time.time() - job.get("updated", job["created"]) > (6 if job.get("kind") == "rig" else 1) * 3600:
+            # the browser went away mid-upload (two lenses: tens of GB, so a single file may take a while)
             job.update(state="failed", error="The upload didn't finish. Upload the video again.")
             save(job)
         out.append(job)
@@ -127,8 +144,36 @@ def new_job(filename, title=None, played_on=None):
     return job
 
 
+def new_rig_job(files, title=None, played_on=None):
+    """A two-lens match: files = {"left": [names in recording order], "right": [...]}. Each file is then uploaded into
+    its slot (rig_slot), and start() queues the job once all have arrived."""
+    if set(files) != set(LENSES) or not all(files[k] for k in LENSES):
+        raise ValueError("a two-lens match needs at least one file for each lens")
+    job_id = uuid.uuid4().hex[:12]
+    (UPLOADS / job_id).mkdir(parents=True, exist_ok=True)
+    JOBS.mkdir(parents=True, exist_ok=True)
+    slots = {}
+    for lens in LENSES:
+        slots[lens] = []
+        for i, name in enumerate(files[lens]):
+            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(name).name)[:80] or "lens.mp4"
+            if Path(safe).suffix.lower() not in VIDEO_EXT:
+                raise ValueError(f"not a video file: {name}")
+            slots[lens].append(dict(name=Path(name).name, path=str((UPLOADS / job_id / f"{lens}_{i:02d}_{safe}").relative_to(db.ROOT)),
+                                    size=0, done=False))
+    first = files["left"][0]
+    job = dict(id=job_id, kind="rig", state="uploading", created=time.time(),
+               filename=f"{len(files['left'])} left + {len(files['right'])} right lens file(s)",
+               title=(title or Path(first).stem.replace("_", " ").strip())[:120], played_on=played_on,
+               lenses=slots, video=f"runs/up_{job_id}/pano.mp4", run=f"runs/up_{job_id}",
+               stages=[dict(key=k, label=l, detail=d, state="pending", progress=0.0) for k, l, d, _ in RIG_STAGES],
+               stage=None, progress=0.0, eta_s=None, message="Uploading…", error=None, warnings=[], match_id=None, log=[])
+    save(job)
+    return job
+
+
 def overall(job):
-    w = {k: wt for k, _, _, wt in STAGES}
+    w = {k: wt for k, _, _, wt in (RIG_STAGES if job.get("kind") == "rig" else STAGES)}
     done = sum(w[s["key"]] * (1.0 if s["state"] in ("done", "skipped") else s["progress"]) for s in job["stages"])
     return round(min(1.0, done / sum(w.values())), 4)
 
@@ -183,7 +228,7 @@ class Runner:
                     s.pop("finished", None)
         if state == "running":
             self.job["stage"] = key
-            self.job["message"] = next(l for k, l, _, _ in STAGES if k == key)
+            self.job["message"] = next(l for k, l, _, _ in (RIG_STAGES if self.job.get("kind") == "rig" else STAGES) if k == key)
         if message:
             self.job["message"] = message
         self.job["progress"] = overall(self.job)
@@ -299,6 +344,114 @@ class Runner:
         self.sub(args, lambda _b, el: self.stage(key, "running", estimate(el, EST_PER_VIDEO_S[key] * max(self.duration, 60))))
         self.stage(key, "done")
 
+    # two lenses on one mast (gegen.rig)
+    def lens_files(self):
+        return {k: [self.root / f["path"] for f in self.job["lenses"][k]] for k in LENSES}
+
+    def rig_check(self):
+        self.stage("check", "running")
+        import cv2
+        try:
+            import torch
+            gpu = torch.cuda.is_available()
+        except ImportError:
+            gpu = False
+        if not gpu:
+            raise RuntimeError("Two-lens matches need an NVIDIA graphics card (none was found on this computer).")
+        info = {}
+        for lens, paths in self.lens_files().items():
+            total, sizes = 0.0, set()
+            for path in paths:
+                cap = cv2.VideoCapture(str(path))
+                w_, h_, fps, n = (cap.get(k) for k in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT, cv2.CAP_PROP_FPS,
+                                                        cv2.CAP_PROP_FRAME_COUNT))
+                ok = cap.isOpened() and cap.read()[0]
+                cap.release()
+                if not ok or not fps or n <= 0:
+                    raise RuntimeError(f"{path.name} has no readable video.")
+                total += n / fps
+                sizes.add((int(w_), int(h_), round(fps, 2)))
+            if len(sizes) > 1:
+                raise RuntimeError(f"The {lens} lens's files differ in size or frame rate: are they from one camera?")
+            (w_, h_, fps), = sizes
+            info[lens] = dict(width=w_, height=h_, fps=fps, duration_s=round(total, 1))
+        if info["left"]["fps"] != info["right"]["fps"]:
+            raise RuntimeError("The two lenses were recorded at different frame rates; set both cameras the same.")
+        self.duration = min(i["duration_s"] for i in info.values())
+        self.job["lens_info"] = info
+        self.job["video_info"] = dict(width=info["left"]["width"], height=info["left"]["height"], fps=info["left"]["fps"],
+                                      duration_s=self.duration)
+        self.stage("check", "done")
+
+    def rig_sync(self):
+        """How many seconds the right lens's recording is behind the left one, from the sound of the first files."""
+        if "offset" in self.job:   # retried: already measured
+            self.stage("sync", "done")
+            return
+        self.stage("sync", "running")
+        from . import rig as R
+        files = self.lens_files()
+        first = min(self.job["lens_info"][k]["duration_s"] for k in LENSES)
+        span = min(300.0, 0.6 * first)
+        off, peak = R.sync(files["left"][0], files["right"][0], start=min(60.0, 0.2 * first), dur=span)
+        if peak < 4:
+            self.job["warnings"].append("The two lenses' sound didn't match well, so they may be out of step by a frame or two.")
+        self.job["offset"] = float(off)
+        self.stage("sync", "done")
+
+    def rig_pitch(self):
+        self.stage("pitch", "running")
+        from . import rig as R
+        from . import rigauto as RA
+        if (self.run_dir / "rig.json").exists():   # retried: already found
+            rig = json.loads((self.run_dir / "rig.json").read_text())
+            self.scale = min(1.0, (R.NVENC_MAX_W - 16) / R.pano_for(rig).w)
+            R.camera_files(rig, self.run_dir, self.duration, self.scale)
+            self.stage("pitch", "done")
+            return
+        bgs = {}
+        for i, (lens, paths) in enumerate(self.lens_files().items()):
+            longest = max(paths, key=lambda p: p.stat().st_size)
+            bgs[lens] = RA.background(longest)
+            self.stage("pitch", "running", 0.15 * (i + 1))
+        rig, share = RA.find(bgs, RIGS, log=self.log)
+        if rig is None or share < RA.GOOD:
+            raise RuntimeError("The pitch couldn't be found automatically for this ground. Mark pitch points for two-lens "
+                               "grounds isn't in the app yet; send the footage to the Gegen team to add the ground.")
+        self.job["pitch_fit"] = round(share, 3)
+        (self.run_dir / "rig.json").write_text(json.dumps(rig, indent=1))
+        self.scale = min(1.0, (R.NVENC_MAX_W - 16) / R.pano_for(rig).w)
+        R.camera_files(rig, self.run_dir, self.duration, self.scale)
+        self.stage("pitch", "done")
+
+    def rig_pass(self):
+        """The whole recording through one GPU pass (gegen.onepass)."""
+        done = ("detections.parquet", "ball_motion.parquet", "shirts_motion.parquet", "people_motion.parquet", "meta.json")
+        if all((self.run_dir / f).exists() for f in done) and (self.root / self.job["video"]).exists():   # retried
+            self.stage("detect", "done")
+            return
+        off = self.job["offset"]
+        info = self.job["lens_info"]
+        start = max(0.0, -off) + RIG_WARM_S
+        end = min(info["left"]["duration_s"], info["right"]["duration_s"] - off) - 1.0
+        if end - start < 30:
+            raise RuntimeError("The two lenses' recordings overlap by less than a minute.")
+        files = self.lens_files()
+        weights = self.root / "models" / "football" / "gegen-detector.pth"
+        args = ["-m", "gegen.onepass", self.run_dir / "rig.json", self.job["run"], "--left", *files["left"], "--right", *files["right"],
+                "--pano", self.job["video"], "--start", f"{start:.3f}", "--dur", f"{end - start:.3f}", "--offset", f"{off:.5f}",
+                "--scale", f"{self.scale:.9f}", "--trt-dir", self.root / "models" / "trt"]
+        if weights.exists():
+            args += ["--weights", weights]
+        self.stage("detect", "running")
+        self.sub(args, lambda buf, _: self.stage("detect", "running", tqdm_fraction(buf)))
+        self.stage("detect", "done")
+
+    def rig_stats(self):
+        self.timed("stats", ["-m", "gegen.run", self.job["video"], "--out", self.job["run"], "--no-video", "--fast", "--tiles", "3"])
+        if not (self.run_dir / "stats.json").exists():
+            raise RuntimeError("The analysis finished without results.")
+
     def people(self):
         if not (self.run_dir / "camera.parquet").exists():   # no pitch: the board can't be drawn
             self.stage("people", "skipped")
@@ -321,7 +474,9 @@ class Runner:
         self.job.update(state="running", worker_pid=os.getpid(), started=time.time(), error=None)
         save(self.job)
         try:
-            for step in (self.check, self.gegen_run, self.people, self.review, self.import_):
+            steps = ((self.rig_check, self.rig_sync, self.rig_pitch, self.rig_pass, self.rig_stats, self.people, self.review,
+                      self.import_) if self.job.get("kind") == "rig" else (self.check, self.gegen_run, self.people, self.review, self.import_))
+            for step in steps:
                 step()
             self.job.update(state="done", progress=1.0, eta_s=0, message="Ready", finished=time.time())
         except Cancelled:

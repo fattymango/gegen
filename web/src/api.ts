@@ -99,6 +99,20 @@ export function uploadVideo(file: File, meta: { title?: string; played_on?: stri
   return { done, abort: () => xhr.abort() }
 }
 
+/** One lens file of a two-lens match into its slot (raw body, as uploadVideo). */
+export function uploadLensFile(jobId: string, lens: 'left' | 'right', index: number, file: File, onProgress: (f: number) => void): { done: Promise<Job>; abort: () => void } {
+  const xhr = new XMLHttpRequest()
+  const done = new Promise<Job>((ok, bad) => {
+    xhr.upload.onprogress = e => e.lengthComputable && onProgress(e.loaded / e.total)
+    xhr.onload = () => xhr.status < 300 ? ok(JSON.parse(xhr.responseText)) : bad(new Error(JSON.parse(xhr.responseText || '{}').detail ?? `upload failed: ${xhr.status}`))
+    xhr.onerror = () => bad(new Error('upload failed: the connection dropped'))
+    xhr.onabort = () => bad(new Error('upload cancelled'))
+  })
+  xhr.open('PUT', `/api/uploads/${jobId}/${lens}/${index}`)
+  xhr.send(file)
+  return { done, abort: () => xhr.abort() }
+}
+
 /** Send a .gegen match file (gegen/archive.py) as the raw body; resolves to the new match's id. */
 export function importMatch(file: File, onProgress: (f: number) => void): { done: Promise<number>; abort: () => void } {
   const xhr = new XMLHttpRequest()
@@ -136,6 +150,8 @@ const browserDrawings = {
 
 export const api = {
   jobs: () => get<Job[]>('/api/jobs'),
+  newRigUpload: (b: { left: string[]; right: string[]; title?: string; played_on?: string }) => send<Job>('/api/uploads/rig', 'POST', b),
+  startRigUpload: (id: string) => send<Job>(`/api/uploads/${id}/start`, 'POST'),
   cancelJob: (id: string) => send<Job>(`/api/jobs/${id}/cancel`, 'POST'),
   retryJob: (id: string) => send<Job>(`/api/jobs/${id}/retry`, 'POST'),
   dismissJob: (id: string) => send<{ dismissed: string }>(`/api/jobs/${id}`, 'DELETE'),
