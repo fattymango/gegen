@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "gegen"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "native-tls",
  "native-windows-gui",

@@ -27,6 +27,7 @@ struct Controls {
     delete: nwg::CheckBox,
     primary: nwg::Button,
     secondary: nwg::Button,
+    update: nwg::Button,
     notice: nwg::Notice,
     fonts: [nwg::Font; 4], // title, heading, body, small
 }
@@ -64,14 +65,15 @@ pub fn run(opts: work::Opts) {
             }
             nwg::Event::OnButtonClick if handle == c2.primary.handle => match screen {
                 Screen::Checked { .. } => send(Msg::Go),
-                Screen::Running => send(Msg::Open),
+                Screen::Running { .. } => send(Msg::Open),
                 Screen::Uninstall { .. } => {
                     send(Msg::Uninstall { delete_matches: c2.delete.check_state() == nwg::CheckBoxState::Checked })
                 }
                 _ => close(&ui2, &tx),
             },
+            nwg::Event::OnButtonClick if handle == c2.update.handle => send(Msg::Update),
             nwg::Event::OnButtonClick if handle == c2.secondary.handle => match screen {
-                Screen::Running => {
+                Screen::Running { .. } => {
                     send(Msg::Stop);
                 }
                 _ => close(&ui2, &tx),
@@ -131,6 +133,8 @@ fn build() -> Result<Controls, nwg::NwgError> {
         .build(&mut c.delete)?;
     nwg::Button::builder().parent(p).text("").position((W - 24 - 110, H - 24 - 34)).size((110, 34)).font(Some(&c.fonts[2])).build(&mut c.primary)?;
     nwg::Button::builder().parent(p).text("").position((W - 24 - 110 - 10 - 110, H - 24 - 34)).size((110, 34)).font(Some(&c.fonts[2])).build(&mut c.secondary)?;
+    nwg::Button::builder().parent(p).text("").position((24, H - 24 - 34)).size((150, 34)).font(Some(&c.fonts[2])).build(&mut c.update)?;
+    c.update.set_visible(false);
     nwg::Notice::builder().parent(p).build(&mut c.notice)?;
     Ok(c)
 }
@@ -164,6 +168,13 @@ fn show(c: &Controls, s: &Screen) {
     };
     c.delete.set_visible(matches!(s, Screen::Uninstall { .. }));
     match s {
+        Screen::Running { update: Some(t) } => {
+            c.update.set_text(&format!("Update to {t}"));
+            c.update.set_visible(true);
+        }
+        _ => c.update.set_visible(false),
+    }
+    match s {
         Screen::Checking => {
             c.heading.set_text("Checking this computer...");
             c.body.set_text("");
@@ -196,10 +207,11 @@ fn show(c: &Controls, s: &Screen) {
             progress(Some(*p), &short);
             buttons(None, Some("Cancel"));
         }
-        Screen::Running => {
+        Screen::Running { update } => {
             c.heading.set_text("Gegen is running");
+            let news = update.as_ref().map(|t| format!("\r\n\r\nGegen {t} is out. Update restarts Gegen; your matches stay.")).unwrap_or_default();
             c.body.set_text(&format!(
-                "It's open in your browser at http://127.0.0.1:{}\r\n\r\nKeep this window open while you use Gegen. Closing it stops Gegen.",
+                "It's open in your browser at http://127.0.0.1:{}\r\n\r\nKeep this window open while you use Gegen. Closing it stops Gegen.{news}",
                 work::PORT
             ));
             progress(None, "");
