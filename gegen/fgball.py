@@ -198,23 +198,24 @@ def shirt(frame, grey, bg, box):
     return tuple(cv2.cvtColor(frame[ys:ye, xs:xe], cv2.COLOR_BGR2Lab)[m].mean(0))
 
 
-def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, shirts=None, find_people=False):
-    """Ball candidate rows (kind ball_cand, source motion) for every analysed frame of the panorama video. Streams:
-    the background is the median of the past BG_SPAN_S of frames, one per BG_STEP_S (a few frames in memory).
-    shirts: detection rows (frame, x0..y1) whose shirt colour to measure against the background as well; their
-    Lab colours come back in shirts' order as a second result. find_people: also player-shaped moving silhouettes
-    none of shirts' boxes cover (third result: player rows, source motion; needs shirts = all player detections)."""
+def _scan(video, pano_params, L, W, fps, stride, f0, f1, want, find_people, gpu=True):
+    """Frames f0..f1 of the panorama video: ball blobs, shirt colours of the detection boxes in want ({frame:
+    (row ids, boxes)}), and missed silhouettes. Starts BG_SPAN_S early so the background is ready at f0."""
     from collections import deque
+    from .rig import Pano
+    pano = Pano(pano_params)
     size, on, tall = expected(pano, L, W)
     inside = expected(pano, L, W, margin=-0.3)[1]   # the pitch itself, a little inside the lines: silhouettes' feet
-    cap = cv2.VideoCapture(str(video))
-    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    ring = deque(maxlen=int(BG_SPAN_S / BG_STEP_S) + 1)
     every, sample = int(round(BG_EVERY_S * fps)), int(round(BG_STEP_S * fps))
-    rows, bg = [], None
-    want = shirts.groupby("frame").groups if shirts is not None else {}
-    lab, found = {}, []
-    for i in range(n):
+    start = max(0, f0 - int(BG_SPAN_S * fps))
+    start -= start % sample   # on a background sample, as a scan from frame 0 would be
+    cap = cv2.VideoCapture(str(video))
+    if start:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+    ring = deque(maxlen=int(BG_SPAN_S / BG_STEP_S) + 1)
+    rows, lab, found, bg = [], {}, [], None
+    med = _median if gpu else (lambda fr: np.median(np.stack(fr), 0).astype(np.uint8))
+    for i in range(start, f1):
         if not cap.grab():
             break
         if i % stride and i % sample:
@@ -222,23 +223,57 @@ def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, sh
         grey = cv2.cvtColor(cap.retrieve()[1], cv2.COLOR_BGR2GRAY)
         if i % sample == 0:
             ring.append(grey)
-        if bg is None or i % every == 0:
-            bg = _median(list(ring))
-        if i % stride == 0 and len(ring) >= 3:
+        if ring and (bg is None or i % every == 0):
+            bg = med(list(ring))
+        if i >= f0 and i % stride == 0 and len(ring) >= 3:
             rows += [dict(frame=i, u=u, v=v, w=w, h=h) for u, v, w, h in blobs(grey, bg, size, on)]
             frame = None
-            if shirts is not None and i in want:
+            ids, boxes = want.get(i, ((), np.zeros((0, 4))))
+            if len(ids):
                 frame = cap.retrieve()[1]
-                for k, b in zip(want[i], shirts.loc[want[i], ["x0", "y0", "x1", "y1"]].to_numpy()):
-                    lab[k] = shirt(frame, grey, bg, b)
+                for k, bx in zip(ids, boxes):
+                    lab[k] = shirt(frame, grey, bg, bx)
             if find_people:
-                boxes = shirts.loc[want[i], ["x0", "y0", "x1", "y1"]].to_numpy() if shirts is not None and i in want else np.zeros((0, 4))
-                for b in people(grey, bg, tall, on, boxes, inside):
+                for bx in people(grey, bg, tall, on, boxes, inside):
                     frame = cap.retrieve()[1] if frame is None else frame
-                    found.append(dict(frame=i, x0=b[0], y0=b[1], x1=b[2], y1=b[3], **dict(zip("LAB", shirt(frame, grey, bg, b)))))
-        if i % 2500 == 0:
-            log(f"motion ball candidates: frame {i}/{n}")
+                    found.append(dict(frame=i, x0=bx[0], y0=bx[1], x1=bx[2], y1=bx[3], **dict(zip("LAB", shirt(frame, grey, bg, bx)))))
     cap.release()
+    return rows, lab, found
+
+
+SCAN_WORKERS = 6   # time ranges scanned side by side (the pass decodes the whole panorama: 32 min on one core for a half)
+
+
+def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, shirts=None, find_people=False, workers=None):
+    """Ball candidate rows (kind ball_cand, source motion) for every analysed frame of the panorama video. Streams:
+    the background is the median of the past BG_SPAN_S of frames, one per BG_STEP_S (a few frames in memory); the
+    video is cut into time ranges scanned in parallel processes (each starts BG_SPAN_S early: same result).
+    shirts: detection rows (frame, x0..y1) whose shirt colour to measure against the background as well; their
+    Lab colours come back in shirts' order as a second result. find_people: also player-shaped moving silhouettes
+    none of shirts' boxes cover (third result: player rows, source motion; needs shirts = all player detections)."""
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+    cap = cv2.VideoCapture(str(video))
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+    want = {}
+    if shirts is not None:
+        for f, idx in shirts.groupby("frame").groups.items():
+            want[int(f)] = (np.asarray(idx), shirts.loc[idx, ["x0", "y0", "x1", "y1"]].to_numpy())
+    k = max(1, min(workers or SCAN_WORKERS, (os.cpu_count() or 2) - 1, n // int(60 * fps) or 1))
+    edges = np.linspace(0, n, k + 1).astype(int)
+    edges[1:-1] -= edges[1:-1] % stride   # ranges start on an analysed frame
+    jobs = [(str(video), pano.params, L, W, fps, stride, int(a), int(b), {f: v for f, v in want.items() if a <= f < b},
+             find_people, k == 1) for a, b in zip(edges[:-1], edges[1:])]
+    log(f"motion pass: {n} frames in {k} parallel ranges")
+    if k == 1:
+        parts = [_scan(*jobs[0])]
+    else:
+        with ProcessPoolExecutor(max_workers=k) as ex:
+            parts = list(ex.map(_scan, *zip(*jobs)))
+    rows = [r for part in parts for r in part[0]]
+    lab = {key: v for part in parts for key, v in part[1].items()}
+    found = [r for part in parts for r in part[2]]
     c = pd.DataFrame(rows, columns=["frame", "u", "v", "w", "h"])
     c["t"] = c.frame / fps
     c = off_players(c, players)
