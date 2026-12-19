@@ -98,7 +98,7 @@ with tempfile.TemporaryDirectory(dir=os.environ.get("GEGEN_TMP")) as d:
 
 # tiled detection: a player cut by a seam is taken whole from the next tile, once
 import supervision as sv
-from gegen.track import merge_tiles, spans
+from gegen.track import merge_regions, spans
 sp = spans(4000, 2)
 assert sp[0][0] == 0 and sp[-1][1] == 4000 and sp[0][1] > sp[1][0]
 (a0, a1), (b0, b1) = sp
@@ -108,7 +108,12 @@ d0 = sv.Detections(xyxy=np.array([[whole[0], 500, whole[2], 580], [a1 - a0 - 20,
 d1 = sv.Detections(xyxy=np.array([[whole[0] - b0, 500, whole[2] - b0, 580], [a1 - b0 - 20, 300, a1 - b0 + 25, 380]], float),
                    confidence=np.array([0.85, 0.8]), class_id=np.array([1, 1]))
 d0.metadata, d1.metadata = dict(source_image=np.zeros(3)), dict(source_image=np.ones(3))   # as rfdetr returns them
-m = merge_tiles([(a0, a1, d0), (b0, b1, d1)], {a1, b0})
+m = merge_regions([((a0, 0, a1, 1000), d0), ((b0, 0, b1, 1000), d1)], 4000, 1000)
 assert len(m) == 2, m.xyxy
 assert any(abs(r[2] - (a1 + 25)) < 1e-6 for r in m.xyxy)   # the seam player is the whole box from tile 1
+# any rectangles: a box cut by a band's bottom edge (inside the picture) is dropped; at the picture's edge it is kept
+top = sv.Detections(xyxy=np.array([[10., 60, 30, 100], [50., 20, 70, 60]]), confidence=np.array([.9, .9]), class_id=np.array([1, 1]))
+low = sv.Detections(xyxy=np.array([[10., 20, 30, 60], [80., 60, 100, 80]]), confidence=np.array([.9, .9]), class_id=np.array([1, 1]))
+m = merge_regions([((0, 0, 200, 100), top), ((0, 40, 200, 120), low)], 200, 120)
+assert sorted(map(tuple, m.xyxy.tolist())) == [(10, 60, 30, 100), (50, 20, 70, 60), (80, 100, 100, 120)], m.xyxy
 print("ok")

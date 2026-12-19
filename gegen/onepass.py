@@ -1,0 +1,227 @@
+"""One GPU pass for a two-lens rig (gegen.rig): each frame is stitched, detected and run through the background pass
+while the panorama video is encoded beside, instead of render_gpu -> gegen.run detection -> fgball.candidates, which
+wrote the panorama and then decoded it twice more. Writes the caches gegen.run picks up (detections.parquet,
+meta.json, ball_ / shirts_ / people_motion.parquet), so `gegen.run PANO --out RUN` goes on from tracking.
+
+usage: python -m gegen.onepass RIG.json LEFT RIGHT RUN_DIR --pano PANO.mp4 --start S --dur D --offset RIGHT_BEHIND_S
+"""
+import argparse
+import json
+import queue
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+
+from . import fgball as FG
+from . import rig as R
+from .track import confident, detector, frame_rows, green_bound
+
+WARM_S = FG.BG_SPAN_S   # background samples taken before the start, so the pass is ready at the first frame
+
+
+def layout(pano, resolution=1344, tiles=3):
+    """Regions of the panorama and the model input shape of each: [((x0, y0, x1, y1), (h, w))]: today's side-by-side
+    tiles, each resized to resolution x resolution. (Tried: a far strip at full detail and the near part at half,
+    ~half the model work, but the model, trained on square pictures, then missed 4% of far and 15% of near players.)"""
+    from .track import spans
+    return [((a, 0, b, pano.h), (resolution, resolution)) for a, b in spans(pano.w, tiles)]
+
+
+def engines(regions, weights, resolution, folder, per_call=2, log=print):
+    """A TensorRT engine for each input shape of a layout (built once, ~1 min each, kept in folder): [(region, path)].
+    Each engine takes the regions of its shape for per_call frames at once."""
+    from rfdetr import RFDETRMedium
+    folder = Path(folder)
+    shapes = {}
+    for _, sh in regions:
+        shapes[sh] = shapes.get(sh, 0) + 1
+    paths, model = {}, None
+    for (h, w), n in shapes.items():
+        name = f"det_{h}x{w}_b{n * per_call}"
+        path = folder / f"{name}.trt"
+        if not path.exists():
+            if model is None:
+                model = RFDETRMedium(resolution=resolution, pretrain_weights=weights)
+            log(f"building TensorRT engine {name} (once)")
+            folder.mkdir(parents=True, exist_ok=True)
+            model.export(output_dir=str(folder), format="tensorrt", shape=(h, w), batch_size=n * per_call, fp16=True,
+                         output_name=name, verbose=False)
+        paths[h, w] = str(path)
+    return [(r, paths[sh]) for r, sh in regions]
+
+
+def _bgr(x):
+    """GPU frames (B, 3, H, W) RGB 0..255 -> list of BGR pictures."""
+    return list(x.clamp(0, 255).byte().flip(1).permute(0, 2, 3, 1).contiguous().cpu().numpy())
+
+
+def run(rig, videos, out_dir, pano_out=None, start=0.0, dur=60.0, offsets=None, scale=None, fps=25, stride=2,
+        weights=None, resolution=1344, batch=4, tiles=3, warm=WARM_S, kind="trt", trt_dir=None, log=print):
+    """videos / offsets: {lens: path / seconds behind the first lens}; start / dur on the first lens's clock.
+    pano_out: also write the panorama video (the app's Original and Review views need it). kind: "trt" (TensorRT,
+    built once per input shape) or "torch" (compiled PyTorch: same detections, ~1.4x slower). Returns the timings."""
+    import torch
+    from tqdm import tqdm
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    T = dict(start=time.time())
+    pano, stitch = R.stitcher(rig, videos, scale, offsets, log)
+    L, W = rig["L"], rig["W"]
+    if kind == "torch":
+        infer, ids = detector(batch, resolution=resolution, weights=weights, fast=True, tiles=tiles)
+    else:
+        regions = layout(pano, resolution, tiles)
+        infer, ids = detector(weights=weights, layout=engines(regions, weights, resolution, trt_dir or out_dir / "trt", log=log))
+    T["setup"] = time.time() - T["start"]
+
+    # this clip's pitch green, from frames across it (as detect() does)
+    look = start + np.linspace(0, dur - 1 / fps, 40)
+    samples, looks = [], []
+    for k in range(0, len(look), batch):
+        x = stitch(look[k:k + batch])
+        samples += _bgr(x)
+        looks += infer(x)
+    lo = green_bound(confident(samples, looks, ids))
+    log(f"pitch colour: lower HSV bound {lo}")
+
+    sc = FG.Scanner(pano.params, L, W, fps, stride)
+    assert sc.sample % stride == 0, "background samples must fall on analysed frames"
+    first = -int(round(warm * fps))
+    first -= first % sc.sample
+    for i in range(first, 0, sc.sample):   # warm the background up on frames before the start
+        g = cv2.cvtColor(_bgr(stitch([start + i / fps]))[0], cv2.COLOR_BGR2GRAY)
+        sc.step(i, g, None, emit=False)
+    T["look"] = time.time() - T["start"] - T["setup"]
+
+    # CPU side, in order, beside the GPU: detection rows, shirt colours, ball blobs, missed silhouettes
+    det_rows, blob_rows, lab, found = [], [], {}, []
+    work, err = queue.Queue(6), []
+
+    busy = [0.0]
+
+    def cpu():
+        try:
+            while (item := work.get()) is not None:
+                tb = time.time()
+                for i, f, d in item:
+                    rows = frame_rows(i, f, d, ids, lo)
+                    k0 = len(det_rows)
+                    det_rows.extend(rows)
+                    mine = [(k0 + j, (r["x0"], r["y0"], r["x1"], r["y1"])) for j, r in enumerate(rows)
+                            if r["kind"] == "player" and r["ground"]]
+                    grey = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+                    r_, lb, fd = sc.step(i, grey, lambda: f, [m[0] for m in mine],
+                                         np.array([m[1] for m in mine]).reshape(-1, 4), find_people=True)
+                    blob_rows.extend(r_)
+                    lab.update(lb)
+                    found.extend(fd)
+                busy[0] += time.time() - tb
+        except BaseException as e:
+            err.append(e)
+            while work.get() is not None:   # keep the GPU side from blocking
+                pass
+    worker = threading.Thread(target=cpu, daemon=True)
+    worker.start()
+    enc = R.encoder(pano, pano_out, fps) if pano_out else None
+    n = int(round(dur * fps))
+    step = batch * stride
+    # the next batch is decoded and stitched on its own CUDA stream while the detector runs on this one (the lens
+    # decoding runs on the GPU's video engine: ~a third of the pass when it waited for the detector)
+    ready, stream = queue.Queue(2), torch.cuda.Stream()
+
+    def produce():
+        try:
+            with torch.cuda.stream(stream):
+                for i0 in range(0, n, step):
+                    idx = np.arange(i0, min(i0 + step, n))
+                    x = stitch(start + idx / fps)
+                    stream.synchronize()
+                    ready.put((idx, x))
+        except BaseException as e:
+            ready.put(e)
+        ready.put(None)
+    threading.Thread(target=produce, daemon=True).start()
+    t0 = time.time()
+    wait = dict(stitch=0.0, gpu=0.0, enc=0.0, cpu=0.0)   # where the pass waits: stitching, detector, encoder, CPU side
+    bar = tqdm(total=n, unit="f", mininterval=10)
+    while True:
+        tw = time.time()
+        got = ready.get()
+        if got is None:
+            break
+        if isinstance(got, BaseException):
+            raise got
+        idx, x = got
+        x.record_stream(torch.cuda.current_stream())   # made on the producer's stream, used on this one
+        tg = time.time()
+        an = idx % stride == 0
+        xa = x[torch.from_numpy(np.flatnonzero(an)).cuda()]
+        dets = infer(xa)
+        frames = _bgr(xa)
+        te = time.time()
+        if enc:
+            enc.put(x)
+        tc = time.time()
+        work.put(list(zip(idx[an].tolist(), frames, dets)))
+        wait["stitch"] += tg - tw
+        wait["gpu"] += te - tg
+        wait["enc"] += tc - te
+        wait["cpu"] += time.time() - tc
+        bar.update(len(idx))
+        if err:
+            break
+    bar.close()
+    work.put(None)
+    worker.join()
+    if err:
+        raise err[0]
+    if enc:
+        enc.close()
+    T["pass"] = time.time() - t0
+    T.update({f"in_{k}": v for k, v in wait.items()}, cpu_busy=busy[0])
+
+    dets = pd.DataFrame(det_rows)
+    dets["t"] = dets.frame / fps
+    allp = dets[(dets.kind == "player") & dets.ground.astype(bool)]
+    res = FG.finish(blob_rows, lab, found, allp, allp, lambda t, u, v: pano.to_pitch(u, v), fps, stride, n, True, log)
+    dets.to_parquet(out_dir / "detections.parquet")
+    for name, r in zip(("ball_motion", "shirts_motion", "people_motion"), res):
+        r.to_parquet(out_dir / f"{name}.parquet")
+    meta = dict(fps=fps, stride=stride, video=str(pano_out or ""), resolution=resolution, weights=weights, tiles=tiles, kind=kind,
+                onepass=dict(start=start, dur=dur, offsets=offsets or {}))
+    (out_dir / "meta.json").write_text(json.dumps(meta))
+    T["total"] = time.time() - T["start"]
+    T = {k: round(v, 1) for k, v in T.items() if k != "start"}
+    log(f"one pass: {T}")
+    return T
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("rig", type=Path)
+    ap.add_argument("left", type=Path)
+    ap.add_argument("right", type=Path)
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--pano", type=Path, default=None, help="also write the panorama video here")
+    ap.add_argument("--start", type=float, default=0.0)
+    ap.add_argument("--dur", type=float, default=60.0)
+    ap.add_argument("--offset", type=float, default=0.0, help="seconds the right lens is behind the left (rig sync)")
+    ap.add_argument("--scale", type=float, default=None)
+    ap.add_argument("--weights", default=None)
+    ap.add_argument("--tiles", type=int, default=3)
+    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--kind", default="trt", choices=["trt", "torch"])
+    ap.add_argument("--trt-dir", type=Path, default=None, help="where the TensorRT engines are kept (built once)")
+    a = ap.parse_args()
+    rig = json.loads(a.rig.read_text())
+    T = run(rig, dict(left=a.left, right=a.right), a.out, a.pano, a.start, a.dur, dict(right=a.offset), a.scale,
+            weights=a.weights, batch=a.batch, tiles=a.tiles, kind=a.kind, trt_dir=a.trt_dir)
+    (a.out / "onepass_times.json").write_text(json.dumps(T))
+
+
+if __name__ == "__main__":
+    main()

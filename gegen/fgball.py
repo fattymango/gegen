@@ -198,45 +198,66 @@ def shirt(frame, grey, bg, box):
     return tuple(cv2.cvtColor(frame[ys:ye, xs:xe], cv2.COLOR_BGR2Lab)[m].mean(0))
 
 
+class Scanner:
+    """The background pass one frame at a time, in order: frames the pass reads go to step()."""
+
+    def __init__(self, pano_params, L, W, fps, stride, gpu=True):
+        from collections import deque
+        from .rig import Pano
+        pano = Pano(pano_params)
+        self.size, self.on, self.tall = expected(pano, L, W)
+        self.inside = expected(pano, L, W, margin=-0.3)[1]   # the pitch itself, a little inside the lines: silhouettes' feet
+        self.every, self.sample = int(round(BG_EVERY_S * fps)), int(round(BG_STEP_S * fps))
+        self.stride = stride
+        self.ring = deque(maxlen=int(BG_SPAN_S / BG_STEP_S) + 1)
+        self.bg = None
+        self.med = _median if gpu else (lambda fr: np.median(np.stack(fr), 0).astype(np.uint8))
+
+    def wants(self, i):
+        return i % self.stride == 0 or i % self.sample == 0
+
+    def step(self, i, grey, frame, ids=(), boxes=None, find_people=False, emit=True):
+        """Frame i (grey picture; frame() gives its BGR picture when needed): (ball blob rows, {row id: shirt Lab}
+        for the boxes, missed silhouettes). emit=False only warms the background up."""
+        if i % self.sample == 0:
+            self.ring.append(grey)
+        if self.ring and (self.bg is None or i % self.every == 0):
+            self.bg = self.med(list(self.ring))
+        rows, lab, found = [], {}, []
+        if not emit or i % self.stride or len(self.ring) < 3:
+            return rows, lab, found
+        bg = self.bg
+        rows = [dict(frame=i, u=u, v=v, w=w, h=h) for u, v, w, h in blobs(grey, bg, self.size, self.on)]
+        boxes = np.zeros((0, 4)) if boxes is None else boxes
+        for k, bx in zip(ids, boxes):
+            lab[k] = shirt(frame(), grey, bg, bx)
+        if find_people:
+            for bx in people(grey, bg, self.tall, self.on, boxes, self.inside):
+                found.append(dict(frame=i, x0=bx[0], y0=bx[1], x1=bx[2], y1=bx[3], **dict(zip("LAB", shirt(frame(), grey, bg, bx)))))
+        return rows, lab, found
+
+
 def _scan(video, pano_params, L, W, fps, stride, f0, f1, want, find_people, gpu=True):
     """Frames f0..f1 of the panorama video: ball blobs, shirt colours of the detection boxes in want ({frame:
     (row ids, boxes)}), and missed silhouettes. Starts BG_SPAN_S early so the background is ready at f0."""
-    from collections import deque
-    from .rig import Pano
-    pano = Pano(pano_params)
-    size, on, tall = expected(pano, L, W)
-    inside = expected(pano, L, W, margin=-0.3)[1]   # the pitch itself, a little inside the lines: silhouettes' feet
-    every, sample = int(round(BG_EVERY_S * fps)), int(round(BG_STEP_S * fps))
+    sc = Scanner(pano_params, L, W, fps, stride, gpu)
     start = max(0, f0 - int(BG_SPAN_S * fps))
-    start -= start % sample   # on a background sample, as a scan from frame 0 would be
+    start -= start % sc.sample   # on a background sample, as a scan from frame 0 would be
     cap = cv2.VideoCapture(str(video))
     if start:
         cap.set(cv2.CAP_PROP_POS_FRAMES, start)
-    ring = deque(maxlen=int(BG_SPAN_S / BG_STEP_S) + 1)
-    rows, lab, found, bg = [], {}, [], None
-    med = _median if gpu else (lambda fr: np.median(np.stack(fr), 0).astype(np.uint8))
+    rows, lab, found = [], {}, []
     for i in range(start, f1):
         if not cap.grab():
             break
-        if i % stride and i % sample:
+        if not sc.wants(i):
             continue
         grey = cv2.cvtColor(cap.retrieve()[1], cv2.COLOR_BGR2GRAY)
-        if i % sample == 0:
-            ring.append(grey)
-        if ring and (bg is None or i % every == 0):
-            bg = med(list(ring))
-        if i >= f0 and i % stride == 0 and len(ring) >= 3:
-            rows += [dict(frame=i, u=u, v=v, w=w, h=h) for u, v, w, h in blobs(grey, bg, size, on)]
-            frame = None
-            ids, boxes = want.get(i, ((), np.zeros((0, 4))))
-            if len(ids):
-                frame = cap.retrieve()[1]
-                for k, bx in zip(ids, boxes):
-                    lab[k] = shirt(frame, grey, bg, bx)
-            if find_people:
-                for bx in people(grey, bg, tall, on, boxes, inside):
-                    frame = cap.retrieve()[1] if frame is None else frame
-                    found.append(dict(frame=i, x0=bx[0], y0=bx[1], x1=bx[2], y1=bx[3], **dict(zip("LAB", shirt(frame, grey, bg, bx)))))
+        ids, boxes = want.get(i, ((), np.zeros((0, 4))))
+        r, lb, fd = sc.step(i, grey, lambda: cap.retrieve()[1], ids, boxes, find_people, emit=i >= f0)
+        rows += r
+        lab.update(lb)
+        found += fd
     cap.release()
     return rows, lab, found
 
@@ -274,6 +295,11 @@ def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, sh
     rows = [r for part in parts for r in part[0]]
     lab = {key: v for part in parts for key, v in part[1].items()}
     found = [r for part in parts for r in part[2]]
+    return finish(rows, lab, found, players, shirts, to_metres, fps, stride, n, find_people, log)
+
+
+def finish(rows, lab, found, players, shirts, to_metres, fps, stride, n, find_people, log=print):
+    """The background pass's per-frame results -> candidates()'s results. n: frames in the video."""
     c = pd.DataFrame(rows, columns=["frame", "u", "v", "w", "h"])
     c["t"] = c.frame / fps
     c = off_players(c, players)
