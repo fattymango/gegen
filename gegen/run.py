@@ -17,12 +17,28 @@ from . import report as R
 
 SHAPE_MIN_COVER = 0.3   # share of the match the team-shape possession must cover, else use touches
 
+OUTSIDE_M = 1.0       # a track more than this far outside the lines...
+OUTSIDE_SHARE = 0.5   # ...for this share of its rows is a coach or substitute by the bench, not a player
+
+
+def lives_outside(players, cam_df, C):
+    """Tracker ids that spend most of their time outside the pitch (players only step out briefly: throw-ins, a ball
+    running out)."""
+    from . import pitch as P
+    xy = P.to_metres(players.t.values, players.x.values, players.y1.values, cam_df, C)
+    out = np.maximum.reduce([-xy[:, 0], xy[:, 0] - P.L, -xy[:, 1], xy[:, 1] - P.W, np.zeros(len(xy))])
+    share = pd.Series(out > OUTSIDE_M, index=players.index).groupby(players.id).mean()
+    return share.index[share > OUTSIDE_SHARE]
+
+
 def build_tracks(dets, players, cam_df=None, C=None):
     """Cached detections + player tracks -> one frame-by-frame table: ball path, teams, keepers, pitch metres, roles."""
     from . import ball
     if cam_df is not None:   # pitch known: people on other pitches / in the crowd and balls off our pitch are not the match
         from .pitch import on_pitch
         players = players[on_pitch(players.t.values, players.x.values, players.y1.values, cam_df, C)]
+        if "rig" in cam_df.columns:   # whole pitch in view: coaches and subs stand by the line all match
+            players = players[~players.id.isin(lives_outside(players, cam_df, C))]
         dets = ball.drop_decoys(dets, cam_df, C)
     balls = ball.path(dets, players)
     if cam_df is not None:
