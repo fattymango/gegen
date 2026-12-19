@@ -85,9 +85,10 @@ PEOPLE_DIFF = 18     # grey levels: moving pixels for whole silhouettes (a littl
 PEOPLE_SIZE = (0.6, 1.5)   # silhouette height vs a standing player there
 PEOPLE_ASPECT = (0.15, 0.8)   # width / height: a shadow on the grass is flat and wide, two players side by side too wide
 PEOPLE_CONF = 0.4    # confidence given to a silhouette the detector missed
+PEOPLE_COVERED = 0.25   # a silhouette overlapping a detection box by this share (of either) is that player already
 
 
-def people(grey, bg, tall, on, boxes):
+def people(grey, bg, tall, on, boxes, inside):
     """Player-shaped moving silhouettes no detection covers: (x0, y0, x1, y1)."""
     fg = ((cv2.absdiff(grey, bg) > PEOPLE_DIFF) & on).astype(np.uint8)
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((5, 3), np.uint8))
@@ -100,9 +101,17 @@ def people(grey, bg, tall, on, boxes):
         if not (e > 0 and PEOPLE_SIZE[0] * e <= h <= PEOPLE_SIZE[1] * e and PEOPLE_ASPECT[0] <= w / h <= PEOPLE_ASPECT[1]
                 and a >= 0.25 * w * h):
             continue
-        u, v = x + w / 2, y + h
-        if len(boxes) and ((boxes[:, 0] - 3 <= u) & (u <= boxes[:, 2] + 3) & (boxes[:, 1] <= v) & (v <= boxes[:, 3] + 0.3 * h)).any():
-            continue
+        if not inside[min(y + h - 1, inside.shape[0] - 1), min(x + w // 2, inside.shape[1] - 1)]:
+            continue   # feet off the pitch: a coach, a substitute, a linesman's flag
+        if len(boxes):
+            # covered if it overlaps a detection much: a silhouette often carries the player's long floodlight shadow
+            # below his feet, so its own 'feet' sit metres nearer the camera than his (a second dot for one player)
+            iw = np.clip(np.minimum(boxes[:, 2], x + w) - np.maximum(boxes[:, 0], x), 0, None)
+            ih = np.clip(np.minimum(boxes[:, 3], y + h) - np.maximum(boxes[:, 1], y), 0, None)
+            inter = iw * ih
+            area_b = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+            if ((inter >= PEOPLE_COVERED * w * h) | (inter >= PEOPLE_COVERED * area_b)).any():
+                continue
         out.append((x, y, x + w, y + h))
     return out
 
@@ -197,6 +206,7 @@ def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, sh
     none of shirts' boxes cover (third result: player rows, source motion; needs shirts = all player detections)."""
     from collections import deque
     size, on, tall = expected(pano, L, W)
+    inside = expected(pano, L, W, margin=-0.3)[1]   # the pitch itself, a little inside the lines: silhouettes' feet
     cap = cv2.VideoCapture(str(video))
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     ring = deque(maxlen=int(BG_SPAN_S / BG_STEP_S) + 1)
@@ -223,7 +233,7 @@ def candidates(video, players, pano, L, W, to_metres, fps, stride, log=print, sh
                     lab[k] = shirt(frame, grey, bg, b)
             if find_people:
                 boxes = shirts.loc[want[i], ["x0", "y0", "x1", "y1"]].to_numpy() if shirts is not None and i in want else np.zeros((0, 4))
-                for b in people(grey, bg, tall, on, boxes):
+                for b in people(grey, bg, tall, on, boxes, inside):
                     frame = cap.retrieve()[1] if frame is None else frame
                     found.append(dict(frame=i, x0=b[0], y0=b[1], x1=b[2], y1=b[3], **dict(zip("LAB", shirt(frame, grey, bg, b)))))
         if i % 2500 == 0:
