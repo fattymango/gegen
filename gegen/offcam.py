@@ -463,6 +463,8 @@ DRAW_OFF_M = 1.0     # boxes whose feet map further than this off the pitch (ben
 
 WHOLE_PITCH_PLAYERS = 19   # as roles: median players per frame from which the camera sees the whole pitch
 OFF_INSIDE_M = 3.0         # officials at least this far inside the touchlines: the referee
+OFF_KIT_RATIO_WHOLE = 0.35  # whole view: a piece is the referee's only if its kit is this much nearer his than its team's
+                            # (first half: at 1.0 a fifth of white/red rows were dropped, 3 of 11 dots missing)
 
 
 def drawn(df, tl, L=105.0, W=68.0):
@@ -487,7 +489,8 @@ def drawn(df, tl, L=105.0, W=68.0):
         off = offs[["L", "A", "B"]].median().values
         team = np.stack([df[(df.kind == "player") & (df.team == k)][["L", "A", "B"]].median().values for k in (0, 1)])
         d_team = np.linalg.norm(kit - team[p.team.values.astype(int)], axis=1)
-        p = p[~(np.linalg.norm(kit - off, axis=1) < d_team)]
+        # whole view: the referee's kit may sit close to a team's (yellow vs white under floodlights): only clearly his
+        p = p[~(np.linalg.norm(kit - off, axis=1) < (OFF_KIT_RATIO_WHOLE if whole else 1.0) * d_team)]
     # the tracker sometimes moves a piece onto another player: cut it wherever it moves faster than anyone runs, so each
     # part is its own dot (smoothing a cut-less jump made a dot slide across the pitch at 40 m/s)
     p = p.sort_values(["id", "t"])
