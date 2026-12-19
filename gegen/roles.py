@@ -133,6 +133,10 @@ def mark_officials(df):
         colour = np.average(shirt.values[lines], axis=0, weights=n.values[lines])
         d_off = np.linalg.norm(shirt.values - colour, axis=1)
         ref = np.flatnonzero((d_off < OFFICIAL_RATIO * d.min(1)) & (n.values >= 30) & ~lines)
+        whole = p.groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS
+        if not whole:   # follow cam: as before (the one-referee rule is unscored on the Sunday / Rangers truth)
+            official[ref] = True
+            ref = ref[:0]
         # one referee at a time: most referee-like first, then only tracks not overlapping him in time. A kit close
         # to the officials' colour (yellow and black stripes vs a yellow referee) otherwise turns whole players into him.
         t0, t1 = g.t.min().values, g.t.max().values
