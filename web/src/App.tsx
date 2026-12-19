@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { api, clock, SHARE, type Calibration, type Match, type MatchSummary, type Player } from './api'
+import { api, clock, importMatch, SHARE, type Calibration, type Match, type MatchSummary, type Player } from './api'
 import { L, LineupPitch, playerLabel, setPitch, teamVar } from './Pitch'
 import PlayerModal from './PlayerModal'
 import CalibrationDialog from './CalibrationDialog'
@@ -53,6 +53,30 @@ export default function App() {
   )
 }
 
+/** Add a match exported from another Gegen (a .gegen file), then open it. */
+function ImportMatch() {
+  const input = useRef<HTMLInputElement>(null)
+  const [state, setState] = useState<{ f: number; abort: () => void } | null>(null)
+  const [error, setError] = useState('')
+  const pick = async (f: File | undefined) => {
+    if (!f) return
+    if (!/\.gegen$/i.test(f.name)) { setError(`${f.name} isn't a Gegen match file (.gegen).`); return }
+    setError('')
+    const up = importMatch(f, x => setState(s => s && { ...s, f: x }))
+    setState({ f: 0, abort: up.abort })
+    try { location.hash = `#/match/${await up.done}` } catch (e) { setError(String((e as Error).message ?? e)) } finally { setState(null) }
+  }
+  return (
+    <div className="import-match">
+      <input ref={input} type="file" accept=".gegen" hidden onChange={e => { pick(e.target.files?.[0]); e.target.value = '' }} />
+      {state
+        ? <span className="muted small" role="status">{state.f < 1 ? `Sending… ${Math.round(state.f * 100)}%` : 'Unpacking…'} <button className="linkish" onClick={state.abort}>Cancel</button></span>
+        : <button className="ghost" onClick={() => input.current?.click()} title="Add a match exported from another Gegen (.gegen file)">Import match</button>}
+      {error && <p className="error small" role="alert">{error}</p>}
+    </div>
+  )
+}
+
 function MatchList() {
   const [list, setList] = useState<MatchSummary[] | null>(null)
   const [error, setError] = useState('')
@@ -64,12 +88,13 @@ function MatchList() {
     <>
       <div className="page-head">
         <div><h1>Matches</h1><p className="muted small" style={{ margin: '4px 0 0' }}>{list.length} analysed</p></div>
+        {!SHARE && <ImportMatch />}
       </div>
       {!SHARE && <Uploads onReady={load} />}
       <div className="card">
         {!list.length ? <p className="empty">No matches yet. Import one with <code>python -m gegen.db import runs/NAME</code>.</p> : (
           <table className="match-table">
-            <thead><tr><th style={{ width: 130 }}>Date</th><th>Match</th><th style={{ width: 140 }}>Analysed</th>{!SHARE && <th style={{ width: 150 }}>Shot review</th>}</tr></thead>
+            <thead><tr><th style={{ width: 130 }}>Date</th><th>Match</th><th style={{ width: 140 }}>Analysed</th>{!SHARE && <th style={{ width: 150 }}>Shot review</th>}{!SHARE && <th style={{ width: 170 }}>Export</th>}</tr></thead>
             <tbody>
               {list.map(m => (
                 <tr key={m.id} onClick={() => (location.hash = `#/match/${m.id}`)}>
@@ -85,6 +110,11 @@ function MatchList() {
                   </td>
                   <td className="ink-2">{Math.round(m.duration_min)} min</td>
                   {!SHARE && <td>{m.to_review ? <span className="review-badge">{m.to_review} to review</span> : <span className="muted small">done</span>}</td>}
+                  {!SHARE && <td className="small" onClick={e => e.stopPropagation()}>
+                    <a href={api.exportMatch(m.id, true)} download title="One compressed .gegen file with everything, original video included">With video</a>
+                    <span className="muted"> · </span>
+                    <a href={api.exportMatch(m.id, false)} download title="The same without the original video: much smaller">without</a>
+                  </td>}
                 </tr>
               ))}
             </tbody>
@@ -248,6 +278,7 @@ function MatchPage({ id, onTitle }: { id: number; onTitle: (t: string) => void }
             {!SHARE && <button className="linkish" onClick={() => calib?.status === 'missing' ? setCalibOpen(true) : setCheckOpen(true)}>Pitch map</button>}</span>
           {m.camera && <span><svg className="i" viewBox="0 0 16 16" aria-hidden><rect x="1.5" y="4" width="9" height="8" rx="1.5" /><path d="M10.5 7l4-2v6l-4-2" /></svg>Camera about {m.camera.height} m high</span>}
           <span>Download <a href={api.report(m.id, 'pdf')} download>PDF</a> · <a href={api.report(m.id, 'xlsx')} download>Excel</a></span>
+          {!SHARE && <span title="One compressed file with everything about this match, for Import match on another Gegen">Export match <a href={api.exportMatch(m.id, true)} download>with video</a> · <a href={api.exportMatch(m.id, false)} download>without video</a></span>}
         </div>
         <nav className="pagetabs" role="tablist" aria-label="Match sections">
           {TABS.map(([k, label, n]) => (
