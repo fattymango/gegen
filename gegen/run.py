@@ -51,7 +51,8 @@ def build_tracks(dets, players, cam_df=None, C=None):
     df = E.assign_keepers(df)
     if cam_df is not None:
         from . import pitch as P, roles as RO
-        df = RO.assign_roles(P.add_pitch(df, cam_df, C))
+        # whole pitch from a low mast: far feet wobble a metre per pixel of height, so a longer median (0.7 s)
+        df = RO.assign_roles(P.add_pitch(df, cam_df, C, smooth=9 if "rig" in cam_df.columns else 5))
     return df, centers
 
 
