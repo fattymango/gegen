@@ -99,6 +99,20 @@ export function uploadVideo(file: File, meta: { title?: string; played_on?: stri
   return { done, abort: () => xhr.abort() }
 }
 
+/** Send a .gegen match file (gegen/archive.py) as the raw body; resolves to the new match's id. */
+export function importMatch(file: File, onProgress: (f: number) => void): { done: Promise<number>; abort: () => void } {
+  const xhr = new XMLHttpRequest()
+  const done = new Promise<number>((ok, bad) => {
+    xhr.upload.onprogress = e => e.lengthComputable && onProgress(e.loaded / e.total)
+    xhr.onload = () => xhr.status < 300 ? ok(JSON.parse(xhr.responseText).id) : bad(new Error(JSON.parse(xhr.responseText || '{}').detail ?? `import failed: ${xhr.status}`))
+    xhr.onerror = () => bad(new Error('import failed: the connection dropped'))
+    xhr.onabort = () => bad(new Error('import cancelled'))
+  })
+  xhr.open('PUT', '/api/matches/import')
+  xhr.send(file)
+  return { done, abort: () => xhr.abort() }
+}
+
 type Stored = DrawingRec & { match: number }
 const KEY = 'gegen-drawings'
 const local = (): Stored[] => JSON.parse(localStorage.getItem(KEY) ?? '[]')
@@ -174,6 +188,7 @@ export const api = {
   video: (id: number, which: string) => src(`/api/matches/${id}/video/${which}`),
   map: (playerId: number, kind: 'heat' | 'passes' | 'shots') => src(`/api/players/${playerId}/map/${kind}.png`),
   report: (matchId: number, kind: 'pdf' | 'xlsx') => src(`/api/matches/${matchId}/report.${kind}`),
+  exportMatch: (matchId: number, video: boolean) => src(`/api/matches/${matchId}/export${video ? '' : '?video=false'}`),
   ...(SHARE ? browserDrawings : {}),
 }
 

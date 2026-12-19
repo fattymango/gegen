@@ -36,6 +36,7 @@ and a moving tactical board. Everything runs on the user's own computer; footage
 | `gegen/process.py` | Upload jobs: a queue run by a background worker, with per-stage progress for the app |
 | `gegen/api.py` | FastAPI backend; serves the built web app from `web/dist` |
 | `gegen/db.py` | SQLite match database (`data/gegen.db`); `python -m gegen.db import RUN` |
+| `gegen/archive.py` | Export / import a processed match as one compressed `.gegen` file (also in the app) |
 | `gegen/people.py`, `offcam.py` | Who is who across the match; the dots on the tactical board |
 | `gegen/review.py` | The Review video (what Gegen saw, drawn on the footage) |
 | `gegen/panofit.py`, `paint_fit.py`, `autofit.py`, `steady.py`, `cam_clean.py` | Whole-match pitch map and camera following |
