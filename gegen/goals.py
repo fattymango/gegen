@@ -111,7 +111,8 @@ def at_centre(k, df):
 
 
 SPOT_BALL_M = 3.0      # a ball resting this close to the centre spot...
-SPOT_BALL_S = 2.0      # ...for this long (pieces up to 5 s apart joined)...
+SPOT_BALL_S = 0.4      # ...for this long (pieces up to 5 s apart joined)... (was 2 s: on the two-lens half the
+                       # kicker hid the ball on the spot, seen only 0.4-0.5 s before the 26:05 and 36:53 kickoffs)
 SPOT_LOOKBACK_S = 45.0  # such a kickoff names a goal only if the ball was in a goal this soon before (real: 10-30 s;
                         # Spain-France 35:42 had a slow midfield ball on the spot 72 s after a near miss)
 SPOT_SPLIT_M = 8.0     # ...with the two teams' medians this far apart along the pitch = a kickoff, even if players
