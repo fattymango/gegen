@@ -461,6 +461,10 @@ KIT_N = 9            # kit colour check: rolling median over this many of a piec
 DRAW_OFF_M = 1.0     # boxes whose feet map further than this off the pitch (bench, spectators, mapping slips): not drawn
 
 
+WHOLE_PITCH_PLAYERS = 19   # as roles: median players per frame from which the camera sees the whole pitch
+OFF_INSIDE_M = 3.0         # officials at least this far inside the touchlines: the referee
+
+
 def drawn(df, tl, L=105.0, W=68.0):
     """What the tactical view draws: one solid dot per player box the camera sees, nothing else. No guesses: an
     estimated spot read as a ghost wherever it was put. Dot = tracker piece cut at jumps (column piece = dot id), position =
@@ -476,7 +480,11 @@ def drawn(df, tl, L=105.0, W=68.0):
     if lab:   # a piece the tracker moved onto a referee: his kit (rolling median) is nearer the officials' than the team's
         p = p.sort_values(["id", "t"])
         kit = p.groupby("id")[["L", "A", "B"]].transform(lambda c: c.rolling(KIT_N, center=True, min_periods=1).median()).values
-        off = df[df.official.fillna(False).astype(bool)][["L", "A", "B"]].median().values
+        offs = df[df.official.fillna(False).astype(bool)]
+        whole = df[df.kind == "player"].groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS
+        if whole:   # whole-pitch view: officials include coaches standing at the line; the kit to avoid is the referee's
+            offs = offs[offs.py.between(OFF_INSIDE_M, W - OFF_INSIDE_M)]
+        off = offs[["L", "A", "B"]].median().values
         team = np.stack([df[(df.kind == "player") & (df.team == k)][["L", "A", "B"]].median().values for k in (0, 1)])
         d_team = np.linalg.norm(kit - team[p.team.values.astype(int)], axis=1)
         p = p[~(np.linalg.norm(kit - off, axis=1) < d_team)]
