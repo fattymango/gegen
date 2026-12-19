@@ -648,9 +648,41 @@ def _start_pitchmap_job(match_id, run, what):
     (run / "pitchmap_job.json").write_text(json.dumps(dict(state="running", step="starting", pid=proc.pid)))
 
 
+def _is_rig(run):
+    return (run / "camera.parquet").exists() and "rig" in pd.read_parquet(run / "camera.parquet").columns
+
+
 @app.get("/api/matches/{match_id}/pitchmap")
 def pitchmap(match_id: int):
-    return _pitchmap_status(_run_of(match_id)[0])
+    run = _run_of(match_id)[0]
+    if _is_rig(run):   # two lenses on a fixed mast: one pitch map for the whole match, nothing to stitch
+        pz = json.loads((run / "pitch.json").read_text())
+        return dict(job=None, ready=False, rig=dict(L=pz["L"], W=pz["W"]))
+    return _pitchmap_status(run)
+
+
+@app.get("/api/matches/{match_id}/rigcheck.jpg")
+def rig_check_image(match_id: int, t: float | None = None):
+    """A two-lens match's panorama at time t (default: mid-match) with its fitted pitch lines drawn on it."""
+    import cv2
+    from . import rig as R
+    run = _run_of(match_id)[0]
+    if not _is_rig(run):
+        raise HTTPException(404, "not a two-lens match")
+    with Session(engine) as s:
+        m = _match(s, match_id)
+        video, dur = m.video, m.duration_min * 60
+    cap = cv2.VideoCapture(str(video))
+    cap.set(cv2.CAP_PROP_POS_MSEC, 1000 * (dur / 2 if t is None else t))
+    ok, im = cap.read()
+    cap.release()
+    if not ok:
+        raise HTTPException(404, "the panorama video can't be read")
+    pz = json.loads((run / "pitch.json").read_text())
+    pano = R.Pano(np.load(run / "camera_C.npy"))
+    R.draw_lines(im, lambda X: pano.project(None, X[:, :2]), pz["L"], pz["W"], color=(0, 230, 255), width=2)
+    ok, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return Response(buf.tobytes(), media_type="image/jpeg")
 
 
 @app.get("/api/matches/{match_id}/pitchmap.jpg")
@@ -686,6 +718,8 @@ def _not_busy(run):
 def pitchmap_build(match_id: int):
     """Stitch the whole match into one picture and find the pitch on it (background, minutes)."""
     run, has_video = _run_of(match_id)
+    if _is_rig(run):
+        raise HTTPException(422, "a two-lens match has one fixed pitch map: nothing to stitch")
     _not_busy(run)
     if not has_video:
         raise HTTPException(422, "the original video file is not available")

@@ -35,6 +35,7 @@ export type Calibration = {
   auto_report: { reason?: string } | null
 }
 export type PitchMap = {
+  rig?: { L: number; W: number }   // two lenses on a fixed mast: one pitch map for the whole match (gegen.rig)
   job: { state: string; step: string } | null; ready: boolean
   width?: number; height?: number; lines?: [number, number][][]; handles?: { name: string; label: string; u: number; v: number }[]; anchors?: { name: string; u: number; v: number }[]; tri?: [number, number, number][]
   rows?: [number[], number[]]   // display stretch: picture y knots, shown y knots (panofit Fitter.rows)
@@ -177,6 +178,7 @@ export const api = {
   setCalibration: (matchId: number, body: { pitch: [number, number] | 'auto'; frames: CalibFrame[] }) =>
     send<Calibration>(`/api/matches/${matchId}/calibration`, 'POST', body),
   pitchmap: (matchId: number) => get<PitchMap>(`/api/matches/${matchId}/pitchmap`),
+  rigCheck: (matchId: number, t?: number) => src(`/api/matches/${matchId}/rigcheck.jpg${t == null ? '' : `?t=${t.toFixed(1)}`}`),
   pitchmapImage: (matchId: number) => `/api/matches/${matchId}/pitchmap.jpg?stretch=1`,
   buildPitchmap: (matchId: number) => send<PitchMap>(`/api/matches/${matchId}/pitchmap/build`, 'POST', {}),
   pitchmapFrame: (matchId: number, t: number, pins: { name: string; u: number; v: number }[]) =>
