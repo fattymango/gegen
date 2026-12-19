@@ -1002,6 +1002,51 @@ def dismiss_job(job_id: str):
     return dict(dismissed=job_id)
 
 
+# ---- moving processed matches between installs (gegen/archive.py) ----
+
+@app.get("/api/matches/{match_id}/export")
+def export_match(match_id: int, video: bool = True):
+    """The match as one compressed .gegen file (rows, reviews, drawings, run folder; the original video unless video=false)."""
+    import re
+    from uuid import uuid4
+    from starlette.background import BackgroundTask
+    from . import archive
+    with Session(engine) as s:
+        title = _match(s, match_id).title
+    folder = db.ROOT / "data" / "exports"
+    folder.mkdir(parents=True, exist_ok=True)
+    out = folder / f"{uuid4().hex}.gegen"
+    try:
+        archive.export_match(match_id, out, video=video)
+    except Exception:
+        out.unlink(missing_ok=True)
+        raise
+    name = re.sub(r'[^\w .,()-]+', "", title).strip() or f"match-{match_id}"
+    return FileResponse(out, media_type="application/zip", filename=f"{name}.gegen", background=BackgroundTask(out.unlink, missing_ok=True))
+
+
+@app.put("/api/matches/import")
+async def import_match(request: Request):
+    """A .gegen file as the raw request body (streamed to disk, as uploads are), added as a new match."""
+    from uuid import uuid4
+    from starlette.concurrency import run_in_threadpool
+    from . import archive
+    folder = db.ROOT / "data" / "imports"
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / f"{uuid4().hex}.gegen"
+    try:
+        with open(tmp, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+        try:
+            match_id = await run_in_threadpool(archive.import_match, tmp)
+        except (ValueError, KeyError, TypeError, __import__("zipfile").BadZipFile, json.JSONDecodeError) as e:
+            raise HTTPException(400, f"could not import this file: {e}")
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dict(id=match_id)
+
+
 dist = db.ROOT / "web" / "dist"
 if dist.exists():
     app.mount("/", StaticFiles(directory=dist, html=True), name="web")
