@@ -604,6 +604,9 @@ END_FROM_ON_M, END_CENTRAL_ON_M = 35.0, 30.0   # ...looser for balls arriving be
 END_CLOSER_M = 2.0    # ...and the ball got this much nearer the goal on the way
 END_MIN_DT_S = 0.1     # kick -> goal line at least this long...
 END_MIN_MS = 10.0      # ...closing on the goal at least this fast (and below SHOT_MAX_MS)
+END_REACH = True       # ...ignoring touches far upfield of the kick (see end_shots)
+END_REACH_M = 5.0
+END_KEEPER_MS = 5.0    # ...or this fast when the defending keeper plays it there (a parry slows the ball before the line)
 END_SAME_ATTACK_S = 5.0  # a second arrival by the same team this soon is the same attack (user-reviewed: 3 false of 3)
 END_ENTRY_GAP_S = 0.3  # ball out of the goal-line zone this long, then back = a new arrival
 END_LATE_S = 0.3      # opponent "touches" this close before the end are the ball arriving at the keeper/defender
@@ -634,12 +637,19 @@ def end_shots(df, segs, dead, sides, cam_C=None):
         att = [tm for tm, g in sides(te).items() if g != goal]
         if not att:
             continue
+        to_goal = lambda o, k="mx1": np.hypot(goal - o.get(k, np.nan), W / 2 - o.get(k.replace("x", "y"), np.nan))
         mine = [s for s in segs if te - END_BACK_S <= s["t1"] <= te and s["team"] == att[0] and not s.get("keeper")]
+        if END_REACH:   # touches further from this goal than any shot are the ball path on something else for a moment
+            mine = [s for s in mine if to_goal(s) <= END_FROM_ON_M]
         if not mine:
             continue
         s = mine[-1]
-        if is_dead(s["t1"]) or any(o["team"] != att[0] and s["t1"] < o["t0"] < te - END_LATE_S for o in segs if not o.get("keeper")):
-            continue   # an opponent played it on the way (a clearance, a pass): touches just before the end are noise
+        # an opponent played it on the way (a clearance, a pass): touches just before the end are noise, and so are
+        # "touches" further from the goal than the kick (the path briefly on a boot or head upfield)
+        if is_dead(s["t1"]) or any(o["team"] != att[0] and s["t1"] < o["t0"] < te - END_LATE_S
+                                   and not (END_REACH and to_goal(o, "mx0") > to_goal(s) + END_REACH_M)
+                                   for o in segs if not o.get("keeper")):
+            continue
         x0, y0 = s.get("mx1", np.nan), s.get("my1", np.nan)
         if np.isnan([x0, y0]).any():
             continue
@@ -650,12 +660,12 @@ def end_shots(df, segs, dead, sides, cam_C=None):
         far, wide_kick = (END_FROM_ON_M, END_CENTRAL_ON_M) if on else (END_FROM_M, END_CENTRAL_M)
         if d0 > far or abs(y0 - W / 2) > wide_kick or d0 - d1 < END_CLOSER_M:
             continue
+        keeper = any(o.get("keeper") and o["team"] != att[0] and te - END_LATE_S <= o["t0"] <= te + 1.0 for o in segs)
         dt, closing = te - s["t1"], (d0 - d1) / max(te - s["t1"], 1e-3)
-        if dt < END_MIN_DT_S or not END_MIN_MS <= closing <= SHOT_MAX_MS:
+        if dt < END_MIN_DT_S or not (END_KEEPER_MS if keeper else END_MIN_MS) <= closing <= SHOT_MAX_MS:
             continue   # arrived at once or impossibly fast: the "kick" was someone else's touch; slow: a roll, not a shot
         if out and out[-1]["team"] == att[0] and s["t1"] - out[-1]["t"] < END_SAME_ATTACK_S:
             continue
-        keeper = any(o.get("keeper") and o["team"] != att[0] and te - END_LATE_S <= o["t0"] <= te + 1.0 for o in segs)
         out.append(dict(t=float(s["t1"]), team=att[0], player=s["id"], speed=round(float(closing), 1),
                         outcome="saved" if keeper else ("on target / unclear" if on else "off target"),
                         u=s["x1"], v=s["y1"], x=float(x0), y=float(y0), end_y=None if np.isnan(y_end) else round(y_end, 1)))
