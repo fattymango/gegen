@@ -139,7 +139,7 @@ def ball_on_spot(df):
         share = [((g[g.team == tm].px < L / 2) == (own.get(tm, 0.0) < L / 2)).mean() for tm in (0, 1)]
         if (t1 - t0 >= SPOT_BALL_S and len(med) == 2 and abs(med.iloc[0] - med.iloc[1]) >= SPOT_SPLIT_M
                 and min(share) >= SPOT_OWN_SHARE):
-            out.append(dict(t0=float(t0), t1=float(t1), lookback=SPOT_LOOKBACK_S))
+            out.append(dict(t0=float(t0), t1=float(t1), lookback=SPOT_LOOKBACK_S, share=float(min(share))))
     return out
 
 
@@ -151,6 +151,9 @@ RESTART_SLACK_S = 1.0  # kickoff end is found from smoothed motion, so play may 
 ATTACK_S = 30       # the scoring team's attack: longest same-team run of touches in this window before the goal
 
 
+BOX_SHARE = 0.75       # a kickoff from the spot this clean (share of each team in its own half; false restarts: 0.66 at
+                       # most on the test matches) is a goal even if the ball was never seen in the goal mouth, when it
+                       # was seen in the goal area before (ground 2: the far goal ~60 m away at the lens edge, ball 2 px)
 GOAL_LINE_M = 2.0      # a ball this close to a goal line is in that goal's mouth whatever the ball path did
 GOAL_VISIT_GAP_S = 1.0  # ball out of the goal mouth this long = a new visit; the goal is the start of the last visit
                         # (was 5 s: the visit then began at the shot before, Sunday/Rangers goals 6-7 s early)
@@ -192,18 +195,22 @@ def goals(kicks, segs, df, cam_C=None):
         from .pitch import L, W
         b = real_balls(df).sort_values("t")
         in_goal = b[in_goal_mouth(b, cam_C)]
+        in_box = b[((b.px < P.MARK["gbox_d"]) | (b.px > L - P.MARK["gbox_d"])) & ((b.py - W / 2).abs() < P.MARK["gbox_w"] / 2)]
         sides = own_goals(df)
     out = []
     for k in kicks:
         look = k.get("lookback", GOAL_LOOKBACK_S)
         a = active.loc[k["t0"] - look:k["t0"] - 3]
-        if a.empty:
+        if a.empty and not pitch:   # with a pitch the ball in a goal decides (ground 2: a slow far-goal scramble)
             continue
-        t_goal = a.index.max()
+        t_goal = a.index.max() if len(a) else None
         goal_side = None
         if pitch:   # a goal puts the ball in a goal mouth: no ball in a goal -> a stoppage, not a goal
             after = out[-1]["restart_t"] if out else -np.inf   # ...after the last goal's restart (a long stoppage then
             g = in_goal[(in_goal.t >= max(k["t0"] - look, after)) & (in_goal.t <= k["t0"])]   # found that goal again)
+            boxed = g.empty and k.get("share", 0) >= BOX_SHARE
+            if boxed:
+                g = in_box[(in_box.t >= max(k["t0"] - look, after)) & (in_box.t <= k["t0"])]
             if g.empty:
                 continue
             ep_id = (g.t.diff().fillna(0) > GOAL_VISIT_GAP_S).cumsum()
@@ -213,7 +220,7 @@ def goals(kicks, segs, df, cam_C=None):
             real = [e for e in eps if not _jumped_in(b, e)]
             # only jumped-in visits: something else ball-like, unless the ball sits on the goal line itself (a ball
             # 5-10 m behind the net during a substitution "scored" on the two-lens match)
-            line = [e for e in eps if (np.minimum(e.px.abs(), (e.px - L).abs()) <= GOAL_LINE_M).any()]
+            line = [e for e in eps if boxed or (np.minimum(e.px.abs(), (e.px - L).abs()) <= GOAL_LINE_M).any()]
             if not real and not line:
                 continue
             episode = (real or line)[-1]
