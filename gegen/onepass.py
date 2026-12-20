@@ -61,7 +61,7 @@ def _bgr(x):
 
 
 def run(rig, videos, out_dir, pano_out=None, start=0.0, dur=60.0, offsets=None, scale=None, fps=25, stride=2,
-        weights=None, resolution=1344, batch=4, tiles=3, warm=WARM_S, kind="trt", trt_dir=None, log=print):
+        weights=None, resolution=1344, batch=4, tiles=3, warm=WARM_S, kind="trt", trt_dir=None, crops=None, log=print):
     """videos / offsets: {lens: path / seconds behind the first lens}; start / dur on the first lens's clock.
     pano_out: also write the panorama video (the app's Original and Review views need it). kind: "trt" (TensorRT,
     built once per input shape) or "torch" (compiled PyTorch: same detections, ~1.4x slower). Returns the timings."""
@@ -70,7 +70,7 @@ def run(rig, videos, out_dir, pano_out=None, start=0.0, dur=60.0, offsets=None, 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     T = dict(start=time.time())
-    pano, stitch = R.stitcher(rig, videos, scale, offsets, log)
+    pano, stitch = R.stitcher(rig, videos, scale, offsets, log, crops)
     L, W = rig["L"], rig["W"]
     if kind == "torch":
         infer, ids = detector(batch, resolution=resolution, weights=weights, fast=True, tiles=tiles)
@@ -206,7 +206,7 @@ def main():
     ap.add_argument("rig", type=Path)
     ap.add_argument("out", type=Path)
     ap.add_argument("--left", type=Path, nargs="+", required=True, help="the left lens's file(s), in recording order")
-    ap.add_argument("--right", type=Path, nargs="+", required=True, help="the right lens's file(s), in recording order")
+    ap.add_argument("--right", type=Path, nargs="+", default=None, help="the right lens's file(s), in recording order")
     ap.add_argument("--pano", type=Path, default=None, help="also write the panorama video here")
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--dur", type=float, default=60.0)
@@ -216,11 +216,16 @@ def main():
     ap.add_argument("--tiles", type=int, default=3)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--kind", default="trt", choices=["trt", "torch"])
+    ap.add_argument("--sbs", action="store_true", help="--left is one video with both lenses side by side (left | right)")
     ap.add_argument("--trt-dir", type=Path, default=None, help="where the TensorRT engines are kept (built once)")
     a = ap.parse_args()
     rig = json.loads(a.rig.read_text())
+    crops = None
+    if a.sbs:   # one recording, the two lenses side by side: each lens is its half of every frame
+        w = rig["lenses"]["left"]["size"][0]
+        a.right, crops = a.left, dict(left=(0, w), right=(w, 2 * w))
     T = run(rig, dict(left=a.left, right=a.right), a.out, a.pano, a.start, a.dur, dict(right=a.offset), a.scale,
-            weights=a.weights, batch=a.batch, tiles=a.tiles, kind=a.kind, trt_dir=a.trt_dir)
+            weights=a.weights, batch=a.batch, tiles=a.tiles, kind=a.kind, trt_dir=a.trt_dir, crops=crops)
     (a.out / "onepass_times.json").write_text(json.dumps(T))
 
 

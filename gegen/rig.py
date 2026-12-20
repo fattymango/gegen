@@ -261,20 +261,37 @@ def pano_for(rig, scale=1.0, margin_deg=3.0, head_m=2.2):
 
 # ---------------------------------------------------------------- the panorama video
 
-def maps(rig, pano, feather_px=150):
-    """Per lens: remap tables pano -> lens picture, and blend weights (feathered at each lens's picture edge)."""
+SEAM_PX = 30   # panorama px over which the picture passes from one lens to the other
+
+
+def maps(rig, pano, feather_px=150, seam_px=SEAM_PX):
+    """Per lens: remap tables pano -> lens picture, and blend weights. Where the lenses overlap, each spot comes from
+    the lens that sees it nearer its own centre (sharpest, least stretched), passing to the other over a narrow seam
+    (seam_px): mixing them evenly across the whole overlap, as before, doubled anything the two lens models put a few
+    px apart and smeared the grass with both lenses' stretched edges (1080p rig: the overlap was ~45% of the width)."""
     D = pano.dirs().reshape(-1, 3)
-    out = {}
+    out, ang = {}, {}
     for k, lens in lenses_of(rig).items():
         uv, ok = lens.project_dirs(D)
         w, h = lens.size
         edge = np.minimum.reduce([uv[:, 0], w - 1 - uv[:, 0], uv[:, 1], h - 1 - uv[:, 1]])
         wt = np.where(ok, np.clip(edge / feather_px, 0, 1), 0.0)
+        c = D @ lens.R.T
+        ang[k] = np.where(ok, np.arctan2(np.hypot(c[:, 0], c[:, 1]), c[:, 2]), np.inf)   # angle off the lens's axis
         uv = np.where(ok[:, None], uv, -1)
-        out[k] = (uv[:, 0].reshape(pano.h, pano.w).astype(np.float32), uv[:, 1].reshape(pano.h, pano.w).astype(np.float32),
-                  wt.reshape(pano.h, pano.w).astype(np.float32))
-    tot = sum(v[2] for v in out.values())
-    return {k: (mx, my, np.where(tot > 0, wt / np.maximum(tot, 1e-6), 0)[..., None].astype(np.float32)) for k, (mx, my, wt) in out.items()}
+        out[k] = (uv, wt)
+    if len(out) == 2:   # the nearer-to-centre lens wins; a short ramp (seam_px of panorama) around where they are equal
+        (a, (uva, wa)), (b, (uvb, wb)) = out.items()
+        k_ = np.clip((ang[b] - ang[a]) * pano.f / max(seam_px, 1), -30, 30)
+        sa = np.where(np.isfinite(ang[a]) & np.isfinite(ang[b]), 1 / (1 + np.exp(-k_ * 4)), 1.0)
+        out = {a: (uva, wa * sa), b: (uvb, wb * (1 - np.where(np.isfinite(ang[a]) & np.isfinite(ang[b]), sa, 0.0)))}
+    tot = sum(v[1] for v in out.values())
+    res = {}
+    for k, (uv, wt) in out.items():
+        wt = np.where(tot > 0, wt / np.maximum(tot, 1e-6), 0)
+        res[k] = (uv[:, 0].reshape(pano.h, pano.w).astype(np.float32), uv[:, 1].reshape(pano.h, pano.w).astype(np.float32),
+                  wt.reshape(pano.h, pano.w)[..., None].astype(np.float32))
+    return res
 
 
 def fast(tables):
@@ -354,12 +371,13 @@ def render(rig, left, right, out, start=0.0, dur=600.0, offset=0.0, fps=25, scal
     return pano
 
 
-def stitcher(rig, videos, scale=None, offsets=None, log=print):
+def stitcher(rig, videos, scale=None, offsets=None, log=print, crops=None):
     """GPU stitching for render_gpu and gegen.onepass: torchcodec decodes each lens straight into GPU memory (4K HEVC
     ~140 fps on an RTX 3060 Ti vs ~15 through an ffmpeg pipe), warping and blending run there too.
     Returns (pano, stitch): stitch(times in seconds on the first lens's clock) -> GPU frames (B, 3, H, W) RGB 0..255
     half. videos / offsets: {lens name: path, or the paths of one recording split in files / seconds behind the first
-    lens}. scale: default fits NVENC's 4096 px."""
+    lens}. scale: default fits NVENC's 4096 px. crops: {lens: (x0, x1)} when the lenses come side by side in one
+    video (each lens is its columns x0..x1 of the frame)."""
     import os
     import torch
     import torch.nn.functional as F
@@ -401,7 +419,10 @@ def stitcher(rig, videos, scale=None, offsets=None, log=print):
         for k, parts in decs.items():
             fps = parts[0].metadata.average_fps
             idx = np.round((t + offsets.get(k, 0.0)) * fps).astype(int)
-            x = frames_at(parts, idx).half()   # B, 3 (RGB), h, w
+            x = frames_at(parts, idx)   # B, 3 (RGB), h, w
+            if crops and k in crops:
+                x = x[..., crops[k][0]:crops[k][1]]
+            x = x.half()
             ims[k] = F.grid_sample(x, grids[k].expand(len(t), -1, -1, -1), mode="bilinear", align_corners=True)
         if not gains:   # once per clip, as gains_for: the two lenses expose on their own
             both = torch.ones_like(next(iter(wts.values())), dtype=torch.bool)
