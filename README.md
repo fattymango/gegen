@@ -66,12 +66,14 @@ Early, and built for amateur footage. It works end to end on Sunday-league match
   frame (about 2 minutes).
 - Player identities can swap over a long match.
 
-The full state and roadmap are in [AGENTS.md](AGENTS.md).
+What's planned is in the [roadmap](ROADMAP.md) and the [issues](https://github.com/fattymango/gegen/issues).
 
 ## Contributing
 
-Issues and pull requests are welcome. Read [AGENTS.md](AGENTS.md) for how things fit together and
-[CONTRIBUTING.md](CONTRIBUTING.md) for the contributor agreement. Please never commit match footage.
+Issues and pull requests are welcome. To find something to work on, see the [roadmap](ROADMAP.md) or issues
+labelled [good first issue](https://github.com/fattymango/gegen/labels/good%20first%20issue) and
+[help wanted](https://github.com/fattymango/gegen/labels/help%20wanted). Read [AGENTS.md](AGENTS.md) for how things
+fit together and [CONTRIBUTING.md](CONTRIBUTING.md) for how to pick an issue and the contributor agreement. Please never commit match footage.
 
 ## License
 
