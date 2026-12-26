@@ -243,7 +243,8 @@ def main():
     colors = [R.lab_to_hex(c) for c in centers]
     cands = None
     if cam_df is not None:   # the detector's own ball guesses, in metres: kickoffs see a ball resting on the spot by them
-        c = dets[dets.kind == "ball_cand"]
+        c = dets[(dets.kind == "ball_cand") & (dets.source.ne("motion") if "source" in dets else True)]   # not the motion
+        # pass's blobs: near the spot they chain all through open play and swallow the kickoff's resting ball
         c = c if "t" in c else c.assign(t=c.frame / meta["fps"])
         c = c[c.conf >= CAND_SPOT_CONF] if "conf" in c else c
         xy = P.to_metres(c.t.values, ((c.x0 + c.x1) / 2).values, ((c.y0 + c.y1) / 2).values, cam_df, C)
