@@ -94,7 +94,7 @@ def match(match_id: int):
             d["stats"] = d["stats"] | dict(shots=tot["shots"], goals=tot["goals"], xg=tot["xg"])
             return d
         return dict(id=m.id, title=m.title, played_on=m.played_on, duration_min=m.duration_min, media=_media(m), camera=_camera(m.run_dir),
-                    pitch=[m.pitch_l, m.pitch_w],
+                    pitch=[m.pitch_l, m.pitch_w], fixed_camera=_is_rig(Path(m.run_dir)),
                     teams=[dict(side=t.side, name=t.name, color=t.color,
                                 stats=t.stats | {k: v for k, v in db.shot_totals(m.shots, t.side).items() if k in ("shots", "shots_on_target", "goals")})
                            for t in m.teams],
@@ -391,6 +391,42 @@ def tracking(match_id: int, t0: float = Query(0, ge=0), t1: float = Query(60, ge
     ball = {t: [round(float(x), 1), round(float(y), 1)] for t, x, y in zip(b.t.values, b.px.values, b.py.values)}
     frames = [[round(float(t), 2), rows[cut[k]:cut[k + 1]], ball.get(t)] for k, t in enumerate(ts)]
     return dict(t0=t0, t1=t1, frames=frames)
+
+
+FOCUS_STEP_S = 0.5
+FOCUS_SMOOTH_S = 3.0   # the virtual camera follows play this smoothly: no jumping after every ball the path loses
+
+
+@app.get("/api/matches/{match_id}/focus")
+def focus(match_id: int):
+    """Where the play is in the picture, for the Follow view of a camera that never moves: per FOCUS_STEP_S
+    [t, x, y] as shares of the video's width and height (the ball where seen, else the middle of the players)."""
+    import cv2
+    with Session(engine) as s:
+        m = _match(s, match_id)
+        run, video = Path(m.run_dir), m.video
+    if not _is_rig(run):
+        raise HTTPException(404, "only for a camera that never moves")
+    cache = run / "focus.json"
+    if cache.exists() and cache.stat().st_mtime >= (run / "tracks.parquet").stat().st_mtime:
+        return json.loads(cache.read_text())
+    cap = cv2.VideoCapture(str(video))
+    w, h = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+    cap.release()
+    df = pd.read_parquet(run / "tracks.parquet", columns=["t", "kind", "x0", "y0", "x1", "y1"])
+    df = df.assign(u=(df.x0 + df.x1) / 2, v=(df.y0 + df.y1) / 2)
+    ball = df[df.kind == "ball"].groupby("t")[["u", "v"]].first()
+    crowd = df[df.kind == "player"].groupby("t")[["u", "v"]].median()
+    at = crowd.copy()
+    at.loc[ball.index.intersection(at.index)] = ball   # the ball where seen
+    grid = np.arange(0, at.index.max() + FOCUS_STEP_S, FOCUS_STEP_S)
+    at = at.reindex(at.index.union(grid)).interpolate(limit_direction="both").reindex(grid)
+    k = max(1, int(FOCUS_SMOOTH_S / FOCUS_STEP_S))
+    at = at.rolling(k, center=True, min_periods=1).median().rolling(k, center=True, min_periods=1).mean()
+    out = dict(step=FOCUS_STEP_S, points=[[round(float(t), 2), round(float(u / w), 4), round(float(v / h), 4)]
+                                         for t, u, v in zip(at.index, at.u, at.v)])
+    cache.write_text(json.dumps(out))
+    return out
 
 
 @app.get("/api/players/{player_id}/heat")

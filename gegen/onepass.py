@@ -34,6 +34,9 @@ def layout(pano, resolution=1344, tiles=3):
     return [((a, 0, b, pano.h), (resolution, resolution)) for a, b in spans(pano.w, tiles)]
 
 
+MAX_BATCH = 6   # crops per engine call: building a batch-8 1344 px engine crashed an 8 GB card (4 tiles x 2 frames)
+
+
 def engines(regions, weights, resolution, folder, per_call=2, log=print):
     """A TensorRT engine for each input shape of a layout (built once, ~1 min each, kept in folder): [(region, path)].
     Each engine takes the regions of its shape for per_call frames at once."""
@@ -44,14 +47,15 @@ def engines(regions, weights, resolution, folder, per_call=2, log=print):
         shapes[sh] = shapes.get(sh, 0) + 1
     paths, model = {}, None
     for (h, w), n in shapes.items():
-        name = f"det_{h}x{w}_b{n * per_call}"
+        b = min(n * per_call, MAX_BATCH)
+        name = f"det_{h}x{w}_b{b}"
         path = folder / f"{name}.trt"
         if not path.exists():
             if model is None:
                 model = RFDETRMedium(resolution=resolution, pretrain_weights=weights)
             log(f"building TensorRT engine {name} (once)")
             folder.mkdir(parents=True, exist_ok=True)
-            model.export(output_dir=str(folder), format="tensorrt", shape=(h, w), batch_size=n * per_call, fp16=True,
+            model.export(output_dir=str(folder), format="tensorrt", shape=(h, w), batch_size=b, fp16=True,
                          output_name=name, verbose=False)
         paths[h, w] = str(path)
     return [(r, paths[sh]) for r, sh in regions]

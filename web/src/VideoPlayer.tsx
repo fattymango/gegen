@@ -16,6 +16,9 @@ const FRAME_S = 1 / 25
 const IDLE_MS = 2500   // controls fade out after this long without the mouse moving while playing
 const PROMPT_AFTER_S = 2.5   // ask about an unreviewed shot once it has played out...
 const PROMPT_WINDOW_S = 4    // ...if playback passes through this window after it (seeking far past it doesn't ask)
+// Follow view: the panorama shown this many times the player's height, more when the play is far away (it looks
+// smaller there), as a camera operator zooms: from the play's height in the picture (0 = top)
+const followZoom = (fy: number) => Math.min(3, Math.max(1.6, 3.2 - 3 * fy))
 
 const Ico = ({ d, fill }: { d: string; fill?: boolean }) => (
   <svg className="i" viewBox="0 0 16 16" aria-hidden style={fill ? { fill: 'currentColor', stroke: 'none' } : undefined}><path d={d} /></svg>
@@ -86,6 +89,35 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
   const [board, setBoard] = useState(() => localStorage.getItem('boardOverlay') === 'on')
   const showBoard = board && canBoard && !tactical
   const setBoardOn = (on: boolean) => { setBoard(on); localStorage.setItem('boardOverlay', on ? 'on' : 'off') }
+  // Follow: a camera that never moves shows the whole pitch small; zoom in on the play and move with it, as a
+  // camera operator would (from the run's focus track: the ball where seen, else the middle of the players)
+  const canFollow = !!m.fixed_camera && !tactical
+  const [followOn, setFollowOn] = useState(() => localStorage.getItem('follow') === 'on')
+  const follow = followOn && canFollow
+  const setFollow = (on: boolean) => { setFollowOn(on); localStorage.setItem('follow', on ? 'on' : 'off') }
+  const focusTrack = useRef<{ step: number; points: [number, number, number][] } | null>(null)
+  useEffect(() => {
+    if (!follow || focusTrack.current) return
+    api.focus(m.id).then(f => { focusTrack.current = f }).catch(() => setFollowOn(false))
+  }, [follow, m.id])
+  useEffect(() => {   // move the zoomed video every frame (straight on the element: no React render per frame)
+    const v = video.current
+    if (!follow || !v) return
+    let raf = 0
+    const tick = () => {
+      raf = requestAnimationFrame(tick)
+      const f = focusTrack.current, b = box.current
+      if (!f || !b || !v.videoWidth) return
+      const i = Math.min(Math.max(v.currentTime / f.step, 0), f.points.length - 1), a = Math.floor(i), c = Math.min(a + 1, f.points.length - 1)
+      const fx = f.points[a][1] + (f.points[c][1] - f.points[a][1]) * (i - a), fy = f.points[a][2] + (f.points[c][2] - f.points[a][2]) * (i - a)
+      const bw = b.clientWidth, bh = bw * 9 / 16, hh = bh * followZoom(fy), ww = hh * v.videoWidth / v.videoHeight
+      const left = ww <= bw ? (bw - ww) / 2 : Math.min(0, Math.max(bw - ww, bw / 2 - fx * ww))
+      const top = Math.min(0, Math.max(bh - hh, bh / 2 - fy * hh))
+      Object.assign(v.style, { width: `${ww}px`, height: `${hh}px`, left: `${left}px`, top: `${top}px` })
+    }
+    tick()
+    return () => { cancelAnimationFrame(raf); Object.assign(v.style, { width: '', height: '', left: '', top: '' }) }
+  }, [follow, video, source])
   // switching Original / Annotated remounts the <video>: carry the moment and play state across
   const carry = useRef<{ t: number; play: boolean } | null>(null)
   const switchTo = (k: string) => {
@@ -201,8 +233,9 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
     <div ref={box} className={`player ${tactical ? 'tactical-mode' : ''} ${full || fillWindow ? 'is-full' : ''} ${fillWindow ? 'fill-window' : ''} ${showControls ? '' : 'idle'}`} onMouseMove={wake}
          onMouseLeave={() => setHover(null)}>
       {tactical && <TacticalView match={m} video={video} options={opts} onPick={onPick} drawing={drawing} draw={draw} />}
+      {follow && <div className="follow-space" aria-hidden />}
       <video ref={video} key={source} src={api.video(m.id, source)} preload="metadata" playsInline
-             className={tactical ? (pipOn ? 'pip' : 'pip hidden') : undefined}
+             className={tactical ? (pipOn ? 'pip' : 'pip hidden') : follow ? 'follow' : undefined}
              style={tactical ? { left: pip.x, top: pip.y, width: pip.w, height: pip.h, right: 'auto', bottom: 'auto' } : undefined}
              onClick={tactical ? undefined : toggle} onDoubleClick={tactical ? undefined : fullscreen}
              onPointerDown={tactical ? pip.start('move') : undefined} onPointerMove={tactical ? pip.move : undefined}
@@ -271,6 +304,10 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
         {canBoard && !tactical && (
           <button className="chip board-chip" aria-pressed={board} onClick={() => setBoardOn(!board)}
                   title="Show the tactical board over the video">Board {board ? 'on' : 'off'}</button>
+        )}
+        {canFollow && (
+          <button className="chip board-chip" aria-pressed={follow} onClick={() => setFollow(!follow)}
+                  title="Zoom in on the play and follow it, like a camera operator">Follow {follow ? 'on' : 'off'}</button>
         )}
       </div>
 

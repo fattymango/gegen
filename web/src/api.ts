@@ -20,6 +20,7 @@ export type Match = {
   id: number; title: string; played_on: string | null; duration_min: number; media: string[]
   pitch: [number, number]; teams: Team[]; players: Player[]; shots: Shot[]
   camera: { height: number; behind: number; level: 'good' | 'limited' | 'low' } | null   // from the stitched-view pitch fit
+  fixed_camera?: boolean   // a panorama / camera that never moves: the Follow view can zoom in on the play
 }
 export type PlayerDetail = Player & { match_id: number; shots: Shot[] }
 export type MatchEvent = {
@@ -158,6 +159,7 @@ export const api = {
   retryJob: (id: string) => send<Job>(`/api/jobs/${id}/retry`, 'POST'),
   dismissJob: (id: string) => send<{ dismissed: string }>(`/api/jobs/${id}`, 'DELETE'),
   jobFrame: (id: string) => `/api/jobs/${id}/frame.jpg`,
+  focus: (matchId: number) => get<{ step: number; points: [number, number, number][] }>(`/api/matches/${matchId}/focus`),
   pitchPreview: (id: string, b: PanoPoints) => send<{ lines: number[][][]; errors: number[]; L: number; W: number }>(`/api/jobs/${id}/pitchfit`, 'POST', b),
   setJobPitch: (id: string, b: PanoPoints) => send<Job>(`/api/jobs/${id}/pitch`, 'POST', b),
   matches: () => get<MatchSummary[]>('/api/matches'),

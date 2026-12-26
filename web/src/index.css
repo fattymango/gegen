@@ -684,3 +684,6 @@ main { max-width: 1312px; margin: 0 auto; padding: 24px 24px 64px; }
 .pp-spots .bad { color: var(--critical); }
 .pp-side { display: grid; gap: 10px; align-content: start; }
 .pp-side .size input { width: 64px; }
+/* Follow view (fixed cameras): the video is zoomed and moved inside the player; the spacer keeps the player 16:9 */
+.player .follow-space { aspect-ratio: 16 / 9; width: 100%; }
+.player video.follow { position: absolute; max-width: none; aspect-ratio: auto; object-fit: fill; }
