@@ -38,6 +38,16 @@ with tempfile.TemporaryDirectory() as d:
             raise SystemExit(f"accepted {bad}")
         except ValueError:
             pass
+    # panorama / fixed camera: its own stages; with no pitch spots yet the job stops and waits for them
+    pano = PR.new_job("pano.mp4", None, None, "pano")
+    assert pano["kind"] == "pano" and [st["key"] for st in pano["stages"]][:3] == ["check", "pitch", "detect"]
+    r = PR.Runner(pano)
+    r.run_dir.mkdir(parents=True)
+    try:
+        r.pano_pitch()
+        raise SystemExit("ran on without pitch spots")
+    except PR.NeedsPitch:
+        pass
     for bad in ("../../etc/passwd", "x.txt"):
         try:
             PR.new_job(bad) if bad.endswith(".txt") else PR.load(bad)

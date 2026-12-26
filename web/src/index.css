@@ -666,3 +666,21 @@ main { max-width: 1312px; margin: 0 auto; padding: 24px 24px 64px; }
 .dz-form.rig .span { grid-column: 1 / -1; margin: 0; }
 .dz-form.rig .dz-actions { grid-column: 1 / -1; justify-content: flex-end; }
 @media (max-width: 900px) { .dz-form.rig { grid-template-columns: 1fr; } }
+/* marking the pitch on a panorama (PanoPitchDialog) */
+.modal.panopitch { width: 97vw; max-width: none; margin: 2vh auto auto; }   /* top-anchored: the picture must not move while spots are being clicked */
+.pp-ask { margin: 0; font-size: 15px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.pp-image { cursor: crosshair; }
+.pp-loupe { position: absolute; pointer-events: none; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 2px 10px rgba(0, 0, 0, .6);
+  background-repeat: no-repeat; background-color: #000; }
+.pp-loupe::after { content: ""; position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px;
+  border: 1px solid #ff3df0; border-radius: 50%; }
+.pp-row { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 16px; align-items: start; }
+.pp-spots { margin: 0; padding: 0; list-style: none; columns: 2; column-gap: 20px; }
+.pp-spots li { display: flex; gap: 6px; align-items: center; padding: 3px 6px; border-radius: 6px; break-inside: avoid; }
+.pp-spots li.on { background: var(--surface-2); outline: 1px solid var(--ink); }
+.pp-spots li.set button.linkish { color: var(--ink); }
+.pp-spots li:not(.set) button.linkish { color: var(--muted); }
+.pp-spots li .ghost { margin-left: auto; padding: 0 6px; }
+.pp-spots .bad { color: var(--critical); }
+.pp-side { display: grid; gap: 10px; align-content: start; }
+.pp-side .size input { width: 64px; }

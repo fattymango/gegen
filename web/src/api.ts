@@ -51,11 +51,12 @@ export type FrameItem = { key: string; pitch: string; t: number; status: 'good' 
 export type FrameDetail = FrameItem & { H: number[][]; share: number | null; parts: Record<string, number[][]>; kp: number[][]; label: { status: string; H: number[][] | null; M?: Record<string, number[][]> | null; Mw?: Record<string, number[][]> | null } | null }
 export type JobStage = { key: string; label: string; detail: string; state: 'pending' | 'running' | 'done' | 'skipped' | 'failed'; progress: number; started?: number; finished?: number }
 export type Job = {
-  id: string; state: 'uploading' | 'queued' | 'running' | 'done' | 'failed' | 'cancelled'; created: number; started?: number; finished?: number
+  id: string; kind?: 'rig' | 'pano' | null; state: 'uploading' | 'queued' | 'running' | 'needs_pitch' | 'done' | 'failed' | 'cancelled'; created: number; started?: number; finished?: number
   filename: string; title: string; size?: number; stages: JobStage[]; stage: string | null; progress: number; eta_s: number | null
   message: string; error: string | null; warnings: string[]; match_id: number | null; log: string[]
   video_info?: { width: number; height: number; fps: number; duration_s: number }
 }
+export type PanoPoints = { pitch: 'auto' | [number, number]; points: [string, number, number][] }
 export type Tool = 'pen' | 'arrow' | 'line' | 'ellipse' | 'rect' | 'circle'   // circle: older centre-and-radius drawings
 export type Shape = { tool: Tool; color: string; pts: [number, number][] }
 export type DrawingRec = { id: number; t: number; shapes: Shape[]; visible: boolean; duration: number }
@@ -86,9 +87,9 @@ async function send<T>(url: string, method: string, body?: unknown): Promise<T> 
 }
 
 /** Stream a video to the server (raw body, so the browser reports upload progress). */
-export function uploadVideo(file: File, meta: { title?: string; played_on?: string }, onProgress: (f: number) => void): { done: Promise<Job>; abort: () => void } {
+export function uploadVideo(file: File, meta: { title?: string; played_on?: string; kind?: 'pano' }, onProgress: (f: number) => void): { done: Promise<Job>; abort: () => void } {
   const xhr = new XMLHttpRequest()
-  const q = new URLSearchParams({ filename: file.name, ...(meta.title ? { title: meta.title } : {}), ...(meta.played_on ? { played_on: meta.played_on } : {}) })
+  const q = new URLSearchParams({ filename: file.name, ...(meta.title ? { title: meta.title } : {}), ...(meta.played_on ? { played_on: meta.played_on } : {}), ...(meta.kind ? { kind: meta.kind } : {}) })
   const done = new Promise<Job>((ok, bad) => {
     xhr.upload.onprogress = e => e.lengthComputable && onProgress(e.loaded / e.total)
     xhr.onload = () => xhr.status < 300 ? ok(JSON.parse(xhr.responseText)) : bad(new Error(JSON.parse(xhr.responseText || '{}').detail ?? `upload failed: ${xhr.status}`))
@@ -156,6 +157,9 @@ export const api = {
   cancelJob: (id: string) => send<Job>(`/api/jobs/${id}/cancel`, 'POST'),
   retryJob: (id: string) => send<Job>(`/api/jobs/${id}/retry`, 'POST'),
   dismissJob: (id: string) => send<{ dismissed: string }>(`/api/jobs/${id}`, 'DELETE'),
+  jobFrame: (id: string) => `/api/jobs/${id}/frame.jpg`,
+  pitchPreview: (id: string, b: PanoPoints) => send<{ lines: number[][][]; errors: number[]; L: number; W: number }>(`/api/jobs/${id}/pitchfit`, 'POST', b),
+  setJobPitch: (id: string, b: PanoPoints) => send<Job>(`/api/jobs/${id}/pitch`, 'POST', b),
   matches: () => get<MatchSummary[]>('/api/matches'),
   match: (id: number) => get<Match>(`/api/matches/${id}`),
   player: (id: number) => get<PlayerDetail>(`/api/players/${id}`),

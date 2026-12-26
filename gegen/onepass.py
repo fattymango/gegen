@@ -5,6 +5,8 @@ meta.json, ball_ / shirts_ / people_motion.parquet), so `gegen.run PANO --out RU
 
 usage: python -m gegen.onepass RIG.json RUN_DIR --left L1 [L2..] --right R1 [R2..] --pano PANO.mp4 --start S --dur D
                               --offset RIGHT_BEHIND_S
+       python -m gegen.onepass PANO_FIT.json RUN_DIR --pano-in VIDEO --dur D     an uploaded panorama (gegen.panocal):
+                              read straight into the GPU, nothing to stitch or encode
 """
 import argparse
 import json
@@ -55,14 +57,30 @@ def engines(regions, weights, resolution, folder, per_call=2, log=print):
     return [(r, paths[sh]) for r, sh in regions]
 
 
+def pano_source(video, params):
+    """An uploaded panorama in the stitcher's shape: (pano, read(times in s) -> GPU frames (B, 3, H, W) RGB 0..255 half)."""
+    import os
+    if os.name == "nt" and os.environ.get("GEGEN_FFMPEG_DLLS"):   # torchcodec needs FFmpeg's shared libraries on Windows
+        os.add_dll_directory(os.environ["GEGEN_FFMPEG_DLLS"])
+    from torchcodec.decoders import VideoDecoder
+    dec = VideoDecoder(str(video), device="cuda", seek_mode="approximate")
+    fps, n = dec.metadata.average_fps, dec.metadata.num_frames
+
+    def read(t):
+        idx = np.clip(np.round(np.asarray(t, float) * fps).astype(int), 0, n - 1)
+        return dec.get_frames_at(idx.tolist()).data.half()
+    return R.Pano(params), read
+
+
 def _bgr(x):
     """GPU frames (B, 3, H, W) RGB 0..255 -> list of BGR pictures."""
     return list(x.clamp(0, 255).byte().flip(1).permute(0, 2, 3, 1).contiguous().cpu().numpy())
 
 
 def run(rig, videos, out_dir, pano_out=None, start=0.0, dur=60.0, offsets=None, scale=None, fps=25, stride=2,
-        weights=None, resolution=1344, batch=4, tiles=3, warm=WARM_S, kind="trt", trt_dir=None, crops=None, log=print):
+        weights=None, resolution=1344, batch=4, tiles=3, warm=WARM_S, kind="trt", trt_dir=None, crops=None, pano_in=None, log=print):
     """videos / offsets: {lens: path / seconds behind the first lens}; start / dur on the first lens's clock.
+    pano_in: an uploaded panorama video instead (rig is then its gegen.panocal fit: L, W, pano).
     pano_out: also write the panorama video (the app's Original and Review views need it). kind: "trt" (TensorRT,
     built once per input shape) or "torch" (compiled PyTorch: same detections, ~1.4x slower). Returns the timings."""
     import torch
@@ -70,7 +88,7 @@ def run(rig, videos, out_dir, pano_out=None, start=0.0, dur=60.0, offsets=None, 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     T = dict(start=time.time())
-    pano, stitch = R.stitcher(rig, videos, scale, offsets, log, crops)
+    pano, stitch = pano_source(pano_in, rig["pano"]) if pano_in else R.stitcher(rig, videos, scale, offsets, log, crops)
     L, W = rig["L"], rig["W"]
     if kind == "torch":
         infer, ids = detector(batch, resolution=resolution, weights=weights, fast=True, tiles=tiles)
@@ -93,8 +111,8 @@ def run(rig, videos, out_dir, pano_out=None, start=0.0, dur=60.0, offsets=None, 
     assert sc.sample % stride == 0, "background samples must fall on analysed frames"
     first = -int(round(warm * fps))
     first -= first % sc.sample
-    for i in range(first, 0, sc.sample):   # warm the background up on frames before the start
-        g = cv2.cvtColor(_bgr(stitch([start + i / fps]))[0], cv2.COLOR_BGR2GRAY)
+    for i in range(first, 0, sc.sample):   # warm the background up on frames before the start (a file: its first seconds)
+        g = cv2.cvtColor(_bgr(stitch([start + (i - first if pano_in else i) / fps]))[0], cv2.COLOR_BGR2GRAY)
         sc.step(i, g, None, emit=False)
     T["look"] = time.time() - T["start"] - T["setup"]
 
@@ -192,7 +210,7 @@ def run(rig, videos, out_dir, pano_out=None, start=0.0, dur=60.0, offsets=None, 
     dets.to_parquet(out_dir / "detections.parquet")
     for name, r in zip(("ball_motion", "shirts_motion", "people_motion"), res):
         r.to_parquet(out_dir / f"{name}.parquet")
-    meta = dict(fps=fps, stride=stride, video=str(pano_out or ""), resolution=resolution, weights=weights, tiles=tiles, kind=kind,
+    meta = dict(fps=fps, stride=stride, video=str(pano_out or pano_in or ""), resolution=resolution, weights=weights, tiles=tiles, kind=kind,
                 onepass=dict(start=start, dur=dur, offsets=offsets or {}))
     (out_dir / "meta.json").write_text(json.dumps(meta))
     T["total"] = time.time() - T["start"]
@@ -205,13 +223,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("rig", type=Path)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--left", type=Path, nargs="+", required=True, help="the left lens's file(s), in recording order")
+    ap.add_argument("--left", type=Path, nargs="+", default=None, help="the left lens's file(s), in recording order")
+    ap.add_argument("--pano-in", type=Path, default=None, help="an uploaded panorama video (then RIG is its gegen.panocal fit)")
     ap.add_argument("--right", type=Path, nargs="+", default=None, help="the right lens's file(s), in recording order")
     ap.add_argument("--pano", type=Path, default=None, help="also write the panorama video here")
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--dur", type=float, default=60.0)
     ap.add_argument("--offset", type=float, default=0.0, help="seconds the right lens is behind the left (rig sync)")
     ap.add_argument("--scale", type=float, default=None)
+    ap.add_argument("--fps", type=float, default=25)
     ap.add_argument("--weights", default=None)
     ap.add_argument("--tiles", type=int, default=3)
     ap.add_argument("--batch", type=int, default=4)
@@ -224,8 +244,10 @@ def main():
     if a.sbs:   # one recording, the two lenses side by side: each lens is its half of every frame
         w = rig["lenses"]["left"]["size"][0]
         a.right, crops = a.left, dict(left=(0, w), right=(w, 2 * w))
+    if not (a.left or a.pano_in):
+        ap.error("give the lens files (--left/--right) or a panorama (--pano-in)")
     T = run(rig, dict(left=a.left, right=a.right), a.out, a.pano, a.start, a.dur, dict(right=a.offset), a.scale,
-            weights=a.weights, batch=a.batch, tiles=a.tiles, kind=a.kind, trt_dir=a.trt_dir, crops=crops)
+            weights=a.weights, batch=a.batch, tiles=a.tiles, kind=a.kind, trt_dir=a.trt_dir, crops=crops, pano_in=a.pano_in, fps=a.fps)
     (a.out / "onepass_times.json").write_text(json.dumps(T))
 
 

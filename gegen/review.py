@@ -72,8 +72,13 @@ def review(run, out=None, t1=None):
     s = WIDTH / Wv
     frames = sorted(df.frame.unique())
     step = int(np.median(np.diff(frames))) if len(frames) > 1 else 1
-    raw = run / "review_raw.mp4"
-    writer = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), fps / step, (WIDTH, int(Hv * s)))
+    import imageio_ffmpeg
+    out = Path(out or run / "review.mp4")
+    size = (WIDTH, int(Hv * s) // 2 * 2)   # H.264 4:2:0 needs even sizes
+    # frames straight into the H.264 encoder (no mp4v file encoded a second time)
+    enc = subprocess.Popen([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                            "-s", f"{size[0]}x{size[1]}", "-r", f"{fps / step:g}", "-i", "-", "-c:v", "libx264", "-preset", "fast",
+                            "-crf", "26", "-pix_fmt", "yuv420p", str(out)], stdin=subprocess.PIPE)
     by_frame = dict(tuple(df.groupby("frame")))
     todo = range(frames[0], frames[-1] + 1, step)
     if lines is not None:   # same camera the positions use (short losses bridged), for every frame at once
@@ -87,7 +92,7 @@ def review(run, out=None, t1=None):
                 cap.grab()
             if not ok:
                 return
-            yield fr, cv2.resize(f, None, fx=s, fy=s)
+            yield fr, cv2.resize(f, size)
 
     from .track import prefetch
     for n, (fr, f) in enumerate(prefetch(read(), 8)):
@@ -123,13 +128,11 @@ def review(run, out=None, t1=None):
         label = f"{int(t // 60):02d}:{int(t % 60):02d}  " + "  ".join(warn)
         cv2.putText(f, label, (11, 25), cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 0, 0), 3)
         cv2.putText(f, label, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 255, 255) if not warn else (80, 80, 255), 1)
-        writer.write(f)
-    writer.release(); cap.release()
-    import imageio_ffmpeg
-    out = Path(out or run / "review.mp4")
-    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-y", "-i", str(raw), "-c:v", "libx264", "-preset", "fast",
-                    "-crf", "26", "-pix_fmt", "yuv420p", str(out)], check=True)
-    raw.unlink()
+        enc.stdin.write(f.tobytes())
+    cap.release()
+    enc.stdin.close()
+    if enc.wait():
+        raise RuntimeError(f"encoding the review video failed (exit code {enc.returncode})")
     return out
 
 

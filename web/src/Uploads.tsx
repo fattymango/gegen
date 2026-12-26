@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, uploadLensFile, uploadVideo, type Job } from './api'
+import PanoPitchDialog from './PanoPitchDialog'
 
 const ACTIVE = new Set(['uploading', 'queued', 'running'])
 const mb = (b?: number) => b == null ? '' : b > 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`
@@ -15,7 +16,8 @@ export default function Uploads({ onReady }: { onReady: () => void }) {
   const [sending, setSending] = useState<{ name: string; f: number; abort: () => void } | null>(null)
   const [error, setError] = useState('')
   const [over, setOver] = useState(false)
-  const [mode, setMode] = useState<'single' | 'rig'>('single')
+  const [mode, setMode] = useState<'single' | 'pano' | 'rig'>('single')
+  const [marking, setMarking] = useState<Job | null>(null)
   const [lenses, setLenses] = useState<{ left: File[]; right: File[] }>({ left: [], right: [] })
   const input = useRef<HTMLInputElement>(null)
   const seenDone = useRef(new Set<string>())
@@ -42,7 +44,7 @@ export default function Uploads({ onReady }: { onReady: () => void }) {
   }
   const start = async () => {
     if (!file) return
-    const up = uploadVideo(file, { title: title.trim() || undefined, played_on: date || undefined }, f => setSending(s => s && { ...s, f }))
+    const up = uploadVideo(file, { title: title.trim() || undefined, played_on: date || undefined, kind: mode === 'pano' ? 'pano' : undefined }, f => setSending(s => s && { ...s, f }))
     setSending({ name: file.name, f: 0, abort: up.abort })
     setFile(null)
     try { await up.done; await refresh() } catch (e) { setError(String((e as Error).message ?? e)) } finally { setSending(null) }
@@ -84,11 +86,12 @@ export default function Uploads({ onReady }: { onReady: () => void }) {
     <div className="uploads">
       <section className={`card dropzone ${over ? 'over' : ''}`} aria-label="Upload a match"
                onDragOver={e => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)}
-               onDrop={e => { e.preventDefault(); setOver(false); mode === 'single' && pick(e.dataTransfer.files[0]) }}>
+               onDrop={e => { e.preventDefault(); setOver(false); mode !== 'rig' && pick(e.dataTransfer.files[0]) }}>
         <input ref={input} type="file" accept="video/*,.mp4,.mov,.mkv,.m4v" hidden onChange={e => { pick(e.target.files?.[0]); e.target.value = '' }} />
         {!file && !sending && (
           <div className="dz-mode" role="radiogroup" aria-label="What was the match filmed with?">
-            <button role="radio" aria-checked={mode === 'single'} className={mode === 'single' ? 'on' : ''} onClick={() => setMode('single')}>One video</button>
+            <button role="radio" aria-checked={mode === 'single'} className={mode === 'single' ? 'on' : ''} onClick={() => setMode('single')}>Follow cam (Veo)</button>
+            <button role="radio" aria-checked={mode === 'pano'} className={mode === 'pano' ? 'on' : ''} onClick={() => setMode('pano')}>Panorama or fixed camera</button>
             <button role="radio" aria-checked={mode === 'rig'} className={mode === 'rig' ? 'on' : ''} onClick={() => setMode('rig')}>Two lenses (left + right)</button>
           </div>
         )}
@@ -109,12 +112,14 @@ export default function Uploads({ onReady }: { onReady: () => void }) {
             </div>
           </form>
         )}
-        {!file && !sending && mode === 'single' && (
+        {!file && !sending && mode !== 'rig' && (
           <div className="dz-empty">
             <span className="dz-icon" aria-hidden><svg className="i" viewBox="0 0 16 16"><path d="M8 11V2.5M4.5 6L8 2.5 11.5 6M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2" /></svg></span>
             <div>
               <h2>Add a match</h2>
-              <p>Drop your Veo video here, or <button className="linkish" onClick={() => input.current?.click()}>choose a file</button>. Gegen finds the players, the ball and the pitch by itself.</p>
+              {mode === 'pano'
+                ? <p>Drop a panorama or a video from a camera that never moves, or <button className="linkish" onClick={() => input.current?.click()}>choose a file</button>. You mark a few pitch spots once, then Gegen does the rest.</p>
+                : <p>Drop your Veo video here, or <button className="linkish" onClick={() => input.current?.click()}>choose a file</button>. Gegen finds the players, the ball and the pitch by itself.</p>}
             </div>
             <button className="primary" onClick={() => input.current?.click()}>Upload video</button>
           </div>
@@ -143,7 +148,8 @@ export default function Uploads({ onReady }: { onReady: () => void }) {
       {shown.map(j => j.state === 'queued'
         ? <QueuedCard key={j.id} job={j} place={waiting.indexOf(j)} running={shown.some(x => x.state === 'running')} onCancel={() => act(api.cancelJob(j.id))} />
         : <JobCard key={j.id} job={j} onCancel={() => act(api.cancelJob(j.id))} onRetry={() => act(api.retryJob(j.id))}
-                   onDismiss={() => act(api.dismissJob(j.id))} />)}
+                   onDismiss={() => act(api.dismissJob(j.id))} onMark={() => setMarking(j)} />)}
+      {marking && <PanoPitchDialog job={marking} onClose={() => setMarking(null)} onSaved={refresh} />}
     </div>
   )
 }
@@ -198,14 +204,14 @@ export function ProcessingBadge() {
   )
 }
 
-function JobCard({ job: j, onCancel, onRetry, onDismiss }: { job: Job; onCancel: () => void; onRetry: () => void; onDismiss: () => void }) {
+function JobCard({ job: j, onCancel, onRetry, onDismiss, onMark }: { job: Job; onCancel: () => void; onRetry: () => void; onDismiss: () => void; onMark: () => void }) {
   const [details, setDetails] = useState(false)
   const [now, setNow] = useState(Date.now() / 1000)
   useEffect(() => { if (j.state !== 'running') return; const t = window.setInterval(() => setNow(Date.now() / 1000), 1000); return () => window.clearInterval(t) }, [j.state])
   const cur = j.stages.find(s => s.key === j.stage)
   const pct = Math.round(j.progress * 100)
   const elapsed = j.started ? (j.finished ?? now) - j.started : 0
-  const status = { uploading: 'Uploading', queued: 'Waiting', running: 'Processing', done: 'Ready', failed: 'Stopped', cancelled: 'Cancelled' }[j.state]
+  const status = { uploading: 'Uploading', queued: 'Waiting', running: 'Processing', needs_pitch: 'Needs you', done: 'Ready', failed: 'Stopped', cancelled: 'Cancelled' }[j.state]
   const info = j.video_info
   return (
     <section className={`card job ${j.state}`} aria-label={`${j.title}: ${status}`}>
@@ -253,7 +259,8 @@ function JobCard({ job: j, onCancel, onRetry, onDismiss }: { job: Job; onCancel:
       <div className="job-actions">
         {j.log.length > 0 && <button className="ghost" aria-expanded={details} onClick={() => setDetails(x => !x)}>{details ? 'Hide details' : 'Details'}</button>}
         <span className="spacer" />
-        {(j.state === 'running' || j.state === 'queued') && <button onClick={onCancel}>Cancel</button>}
+        {(j.state === 'running' || j.state === 'queued' || j.state === 'needs_pitch') && <button onClick={onCancel}>Cancel</button>}
+        {j.state === 'needs_pitch' && <button className="primary" onClick={onMark}>Mark the pitch</button>}
         {(j.state === 'failed' || j.state === 'cancelled') && <><button className="ghost" onClick={onDismiss}>Dismiss</button><button className="primary" onClick={onRetry}>Retry</button></>}
         {j.state === 'done' && <><button className="ghost" onClick={onDismiss}>Dismiss</button>
           {j.match_id && <a className="btn primary" href={`#/match/${j.match_id}`}>Open match</a>}</>}

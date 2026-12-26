@@ -963,11 +963,12 @@ def _job(job_id):
 
 @app.put("/api/uploads")
 async def upload(request: Request, filename: str = Query(..., max_length=200), title: str | None = Query(None, max_length=120),
-                 played_on: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")):
-    """The video is the raw request body, streamed to disk (no multipart: that would buffer in /tmp)."""
+                 played_on: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"), kind: Literal["pano"] | None = None):
+    """The video is the raw request body, streamed to disk (no multipart: that would buffer in /tmp).
+    kind=pano: a panorama or other camera that never moves (the user marks the pitch once, gegen.panocal)."""
     from . import process as PR
     try:
-        job = PR.new_job(filename, title, played_on)
+        job = PR.new_job(filename, title, played_on, kind)
     except ValueError as e:
         raise HTTPException(400, str(e))
     dest = db.ROOT / job["video"]
@@ -1066,7 +1067,7 @@ def cancel_job(job_id: str):
     job = _job(job_id)
     if job["state"] == "running":
         PR.cancel_flag(job_id).touch()   # the worker stops the current step and marks the job
-    elif job["state"] in ("queued", "uploading"):
+    elif job["state"] in ("queued", "uploading", "needs_pitch"):
         job.update(state="cancelled", message="Cancelled")
         PR.save(job)
     return _job(job_id)
@@ -1083,6 +1084,67 @@ def retry_job(job_id: str):
         s.update(state="pending", progress=0.0)
         s.pop("started", None), s.pop("finished", None)
     job.update(state="queued", progress=0.0, error=None, eta_s=None, message="Waiting to start", warnings=[], log=[])
+    PR.save(job)
+    PR.ensure_worker()
+    return job
+
+
+@app.get("/api/jobs/{job_id}/frame.jpg")
+def job_frame(job_id: str, t: float | None = Query(None, ge=0)):
+    """A still of an uploaded video (default: a third of the way in) for marking the pitch."""
+    import cv2
+    job = _job(job_id)
+    cap = cv2.VideoCapture(str(db.ROOT / job["video"]))
+    dur = job.get("video_info", {}).get("duration_s", 0)
+    cap.set(cv2.CAP_PROP_POS_MSEC, 1000 * (dur / 3 if t is None else t))
+    ok, img = cap.read()
+    cap.release()
+    if not ok:
+        raise HTTPException(404, "no frame at that time")
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    return Response(buf.tobytes(), media_type="image/jpeg")
+
+
+class PanoPoints(BaseModel):
+    pitch: tuple[float, float] | Literal["auto"]
+    points: list[tuple[str, float, float]] = Field(min_length=4, max_length=40)   # pitch spot name (gegen.rig), u, v (px)
+
+
+def _pano_fit(job, body):
+    from . import panocal
+    info = job.get("video_info")
+    if job.get("kind") != "pano" or not info:
+        raise HTTPException(409, "this job doesn't take pitch spots")
+    pitch = "auto" if body.pitch == "auto" else f"{body.pitch[0]:g}x{body.pitch[1]:g}"
+    try:
+        fitted, errs = panocal.fit(dict(size=[info["width"], info["height"]], pitch=pitch, points=[list(p) for p in body.points]), log=lambda _: None)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return fitted, errs
+
+
+@app.post("/api/jobs/{job_id}/pitchfit")
+def job_pitch_preview(job_id: str, body: PanoPoints):
+    """Fit the pitch to the spots marked so far: the lines to draw over the still, each spot's error and the size."""
+    from . import panocal
+    fitted, errs = _pano_fit(_job(job_id), body)
+    return dict(lines=panocal.overlay(fitted), errors=[round(e, 1) for e in errs], L=round(fitted["L"], 1), W=round(fitted["W"], 1))
+
+
+@app.post("/api/jobs/{job_id}/pitch")
+def job_pitch(job_id: str, body: PanoPoints):
+    """Save the pitch from the marked spots and carry on processing."""
+    from . import process as PR
+    job = _job(job_id)
+    if job["state"] != "needs_pitch":
+        raise HTTPException(409, "this match isn't waiting for its pitch")
+    fitted, errs = _pano_fit(job, body)
+    run = db.ROOT / job["run"]
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "pano_fit.json").write_text(json.dumps(dict(fitted, points=[list(p) for p in body.points], errors=errs), indent=1))
+    for st in job["stages"]:   # timings start again: the wait for the user isn't processing time
+        st.pop("started", None), st.pop("finished", None)
+    job.update(state="queued", message="Waiting to start", warnings=[])   # check runs again and re-adds its own
     PR.save(job)
     PR.ensure_worker()
     return job

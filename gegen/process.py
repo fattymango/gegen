@@ -46,6 +46,17 @@ RIG_STAGES = [
     ("review", "Drawing the review video", "Drawing what Gegen saw onto the video so you can check it.", 0.07),
     ("import", "Adding the match to your library", "Saving the stats, players and shots.", 0.01),
 ]
+# a panorama or other camera that never moves: the user marks a few pitch spots once (gegen.panocal), then the same
+# fixed-map route as two lenses (tiled detection, background ball pass, tracking in metres)
+PANO_STAGES = [
+    ("check", "Checking the video", "Reading the file: length, resolution and frame rate.", 0.01),
+    ("pitch", "Mapping the pitch", "Waiting for you to mark a few pitch spots. The camera never moves, so this is done once.", 0.01),
+    ("detect", "Finding players and the ball", "Looking at every other frame for players and the ball. This is the longest step.", 0.70),
+    ("stats", "Working out the match", "Following each player, teams, possession, passes, shots and goals.", 0.12),
+    ("people", "Placing players on the tactical board", "Recognising the same player across the match and placing them on the board.", 0.08),
+    ("review", "Drawing the review video", "Drawing what Gegen saw onto the video so you can check it.", 0.07),
+    ("import", "Adding the match to your library", "Saving the stats, players and shots.", 0.01),
+]
 STAGE_KEYS = [s[0] for s in STAGES]
 LENSES = ("left", "right")
 RIGS = db.ROOT / "data" / "rigs"      # grounds seen before (gegen.rigauto starts from these)
@@ -128,17 +139,21 @@ def all_jobs():
     return sorted(out, key=lambda j: j["created"], reverse=True)
 
 
-def new_job(filename, title=None, played_on=None):
+def stages_of(job):
+    return {"rig": RIG_STAGES, "pano": PANO_STAGES}.get(job.get("kind"), STAGES)
+
+
+def new_job(filename, title=None, played_on=None, kind=None):
     job_id = uuid.uuid4().hex[:12]
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).name)[:80] or "match.mp4"
     if Path(safe).suffix.lower() not in VIDEO_EXT:
         raise ValueError(f"not a video file: {filename}")
     (UPLOADS / job_id).mkdir(parents=True, exist_ok=True)
     JOBS.mkdir(parents=True, exist_ok=True)
-    job = dict(id=job_id, state="uploading", created=time.time(), filename=Path(filename).name,
+    job = dict(id=job_id, kind=kind, state="uploading", created=time.time(), filename=Path(filename).name,
                title=(title or Path(filename).stem.replace("_", " ").strip())[:120], played_on=played_on,
                video=str((UPLOADS / job_id / safe).relative_to(db.ROOT)), run=f"runs/up_{job_id}",
-               stages=[dict(key=k, label=l, detail=d, state="pending", progress=0.0) for k, l, d, _ in STAGES],
+               stages=[dict(key=k, label=l, detail=d, state="pending", progress=0.0) for k, l, d, _ in stages_of(dict(kind=kind))],
                stage=None, progress=0.0, eta_s=None, message="Uploading…", error=None, warnings=[], match_id=None, log=[])
     save(job)
     return job
@@ -173,7 +188,7 @@ def new_rig_job(files, title=None, played_on=None):
 
 
 def overall(job):
-    w = {k: wt for k, _, _, wt in (RIG_STAGES if job.get("kind") == "rig" else STAGES)}
+    w = {k: wt for k, _, _, wt in stages_of(job)}
     done = sum(w[s["key"]] * (1.0 if s["state"] in ("done", "skipped") else s["progress"]) for s in job["stages"])
     return round(min(1.0, done / sum(w.values())), 4)
 
@@ -199,7 +214,35 @@ def estimate(elapsed, expected):
 
 # ---------- the worker ----------
 
+def kill(proc):
+    """End a pipeline subprocess and everything it started."""
+    if os.name == "nt":
+        # no process groups on Windows: /T also ends the pitch finder's pool workers, which kill() orphaned
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                       creationflags=0x0800_0000)   # CREATE_NO_WINDOW
+    else:
+        os.killpg(proc.pid, signal.SIGTERM)
+
+
+def gpu_ok():
+    try:
+        import torch
+        return torch.cuda.is_available()
+    except ImportError:
+        return False
+
+
+def onepass_ok():
+    """The single GPU pass needs GPU video decoding (torchcodec) and TensorRT besides an NVIDIA card."""
+    from importlib.util import find_spec
+    return gpu_ok() and all(find_spec(m) for m in ("torchcodec", "tensorrt"))
+
+
 class Cancelled(Exception):
+    pass
+
+
+class NeedsPitch(Exception):   # the job waits for the user's pitch spots (POST /api/jobs/ID/pitch), then is queued again
     pass
 
 
@@ -228,7 +271,7 @@ class Runner:
                     s.pop("finished", None)
         if state == "running":
             self.job["stage"] = key
-            self.job["message"] = next(l for k, l, _, _ in (RIG_STAGES if self.job.get("kind") == "rig" else STAGES) if k == key)
+            self.job["message"] = next(l for k, l, _, _ in stages_of(self.job) if k == key)
         if message:
             self.job["message"] = message
         self.job["progress"] = overall(self.job)
@@ -246,12 +289,7 @@ class Runner:
     def check_cancel(self):
         if cancel_flag(self.job["id"]).exists():   # a separate file: the API never writes the job file while it runs
             if self.proc and self.proc.poll() is None:
-                if os.name == "nt":
-                    # no process groups on Windows: /T also ends the pitch finder's pool workers, which kill() orphaned
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True,
-                                   creationflags=0x0800_0000)   # CREATE_NO_WINDOW
-                else:
-                    os.killpg(self.proc.pid, signal.SIGTERM)
+                kill(self.proc)
             raise Cancelled()
 
     def sub(self, args, on_tick, env=None):
@@ -351,12 +389,7 @@ class Runner:
     def rig_check(self):
         self.stage("check", "running")
         import cv2
-        try:
-            import torch
-            gpu = torch.cuda.is_available()
-        except ImportError:
-            gpu = False
-        if not gpu:
+        if not gpu_ok():
             raise RuntimeError("Two-lens matches need an NVIDIA graphics card (none was found on this computer).")
         info = {}
         for lens, paths in self.lens_files().items():
@@ -447,6 +480,72 @@ class Runner:
         self.sub(args, lambda buf, _: self.stage("detect", "running", tqdm_fraction(buf)))
         self.stage("detect", "done")
 
+    # a panorama or fixed camera (gegen.panocal)
+    def pano_pitch(self):
+        fit = self.run_dir / "pano_fit.json"
+        if not fit.exists():
+            self.stage("pitch", "running", message="Mark the pitch to continue")
+            raise NeedsPitch()
+        from . import panocal
+        panocal.write(json.loads(fit.read_text()), self.run_dir, self.duration)
+        self.stage("pitch", "done")
+
+    def pano_run(self):
+        """One GPU pass (gegen.onepass: each frame read once, TensorRT detector, ball and missed-player pass beside it),
+        then tracking in metres and events. Without an NVIDIA card: gegen.run's own detection (slower)."""
+        info = self.job["video_info"]
+        tiles = "3" if info["width"] > 2.5 * info["height"] else "1"
+        if onepass_ok() and not (self.run_dir / "detections.parquet").exists():
+            weights = self.root / "models" / "football" / "gegen-detector.pth"
+            args = ["-m", "gegen.onepass", self.run_dir / "pano_fit.json", self.job["run"], "--pano-in", self.job["video"],
+                    "--dur", f"{info['duration_s'] - 0.5:.3f}", "--fps", f"{info['fps']:g}", "--tiles", tiles,
+                    "--trt-dir", self.root / "models" / "trt"]
+            if weights.exists():
+                args += ["--weights", weights]
+            self.stage("detect", "running")
+            self.sub(args, lambda buf, _: self.stage("detect", "running", tqdm_fraction(buf)))
+        state = {"since": None}
+
+        def tick(buf, _):
+            if not (self.run_dir / "detections.parquet").exists():
+                self.stage("detect", "running", tqdm_fraction(buf))
+                return
+            if state["since"] is None:
+                state["since"] = time.time()
+                if not self.done("detect"):
+                    self.stage("detect", "done")
+            self.stage("stats", "running", estimate(time.time() - state["since"], 0.6 * max(self.duration, 60)))
+
+        self.sub(["-m", "gegen.run", self.job["video"], "--out", self.job["run"], "--no-video", "--fast", "--tiles", tiles], tick)
+        for k in ("detect", "stats"):
+            if not self.done(k):
+                self.stage(k, "done")
+        if not (self.run_dir / "stats.json").exists():
+            raise RuntimeError("The analysis finished without results.")
+
+    def done(self, key):
+        return next(s for s in self.job["stages"] if s["key"] == key)["state"] == "done"
+
+    def board_and_review(self):
+        """The tactical board and the review video side by side: neither needs the other's output."""
+        self.stage("review", "running")
+        logf = open(self.run_dir / "review.log", "w", encoding="utf-8")
+        rv = subprocess.Popen([sys.executable, "-m", "gegen.review", self.job["run"]], cwd=self.root, stdout=logf,
+                              stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUTF8": "1"}, start_new_session=True)
+        t0 = time.time()
+        try:
+            self.people()
+            while rv.poll() is None:
+                self.stage("review", "running", estimate(time.time() - t0, EST_PER_VIDEO_S["review"] * max(self.duration, 60)))
+                time.sleep(1)
+        finally:
+            if rv.poll() is None:   # cancelled or the board failed
+                kill(rv)
+            logf.close()
+        if rv.returncode != 0:
+            raise RuntimeError(f"gegen.review stopped with exit code {rv.returncode}")
+        self.stage("review", "done")
+
     def rig_stats(self):
         self.timed("stats", ["-m", "gegen.run", self.job["video"], "--out", self.job["run"], "--no-video", "--fast", "--tiles", "3"])
         if not (self.run_dir / "stats.json").exists():
@@ -457,9 +556,6 @@ class Runner:
             self.stage("people", "skipped")
             return
         self.timed("people", ["-m", "gegen.people", self.job["run"], self.job["video"]])
-
-    def review(self):
-        self.timed("review", ["-m", "gegen.review", self.job["run"]])
 
     def import_(self):
         self.stage("import", "running")
@@ -474,13 +570,16 @@ class Runner:
         self.job.update(state="running", worker_pid=os.getpid(), started=time.time(), error=None)
         save(self.job)
         try:
-            steps = ((self.rig_check, self.rig_sync, self.rig_pitch, self.rig_pass, self.rig_stats, self.people, self.review,
-                      self.import_) if self.job.get("kind") == "rig" else (self.check, self.gegen_run, self.people, self.review, self.import_))
+            steps = {"rig": (self.rig_check, self.rig_sync, self.rig_pitch, self.rig_pass, self.rig_stats, self.board_and_review, self.import_),
+                     "pano": (self.check, self.pano_pitch, self.pano_run, self.board_and_review, self.import_)
+                     }.get(self.job.get("kind"), (self.check, self.gegen_run, self.board_and_review, self.import_))
             for step in steps:
                 step()
             self.job.update(state="done", progress=1.0, eta_s=0, message="Ready", finished=time.time())
         except Cancelled:
             self.job.update(state="cancelled", message="Cancelled", eta_s=None)
+        except NeedsPitch:
+            self.job.update(state="needs_pitch", message="Mark the pitch to continue", eta_s=None)
         except Exception as e:   # one failed match must not stop the queue
             for s in self.job["stages"]:
                 if s["state"] == "running":
