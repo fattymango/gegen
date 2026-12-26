@@ -346,14 +346,15 @@ NVENC_MAX_W = 4096   # widest picture the GPU's H.264 encoder takes
 _NVENC = []
 
 
-def h264(quality=21):
-    """ffmpeg encoder args: the GPU's H.264 encoder (NVENC: this ffmpeg needs NVIDIA driver 610+), else x264 on the CPU."""
+def h264(quality=21, width=0):
+    """ffmpeg encoder args: the GPU's H.264 encoder (NVENC: this ffmpeg needs NVIDIA driver 610+; at most NVENC_MAX_W
+    wide), else x264 on the CPU."""
     if not _NVENC:
         from imageio_ffmpeg import get_ffmpeg_exe
         r = subprocess.run([get_ffmpeg_exe(), "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=256x256:rate=25", "-t", "0.2",
                             "-c:v", "h264_nvenc", "-f", "null", "-"], capture_output=True)
         _NVENC.append(r.returncode == 0)
-    return (["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(quality + 3)] if _NVENC[0]
+    return (["-c:v", "h264_nvenc", "-preset", "p4", "-cq", str(quality + 3)] if _NVENC[0] and width <= NVENC_MAX_W
             else ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(quality)])
 
 
@@ -456,7 +457,7 @@ def encoder(pano, out, fps):
     from imageio_ffmpeg import get_ffmpeg_exe
     # frames arrive as YUV 4:2:0 made on the GPU: ffmpeg's own single-threaded colour conversion capped this at 34 fps
     enc = subprocess.Popen([get_ffmpeg_exe(), "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p",
-                            "-s", f"{pano.w}x{pano.h}", "-r", str(fps), "-i", "-", *h264(), str(out)], stdin=subprocess.PIPE)
+                            "-s", f"{pano.w}x{pano.h}", "-r", str(fps), "-i", "-", *h264(width=pano.w), str(out)], stdin=subprocess.PIPE)
     q = queue.Queue(4)   # the pipe write runs beside the GPU work (it was a third of the time)
 
     def write():

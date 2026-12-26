@@ -91,6 +91,9 @@ PEOPLE_COVERED = 0.25   # a silhouette overlapping a detection box by this share
 def people(grey, bg, tall, on, boxes, inside):
     """Player-shaped moving silhouettes no detection covers: (x0, y0, x1, y1)."""
     fg = ((cv2.absdiff(grey, bg) > PEOPLE_DIFF) & on).astype(np.uint8)
+    # speckle first: a mast that sways a pixel or two lights up the grass texture, and closing glued that into
+    # player-sized blobs on empty grass (ghost players on the two-lens Vole spor clip)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((5, 3), np.uint8))
     n, _, st, _ = cv2.connectedComponentsWithStats(fg)
     out = []

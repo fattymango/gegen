@@ -16,6 +16,14 @@ from . import report as R
 
 
 SHAPE_MIN_COVER = 0.3   # share of the match the team-shape possession must cover, else use touches
+SHAPE_MAX_GAP = 25.0    # points: team shape and touches this far apart on the split = shape has broken down (a 5-min
+                        # two-lens clip: shape 90/10, touches and passes ~45/55), so go by touches
+
+
+def _share0(poss):
+    """Team 0's share of possession time, in percent."""
+    d = (poss.t1 - poss.t0).astype(float).groupby(poss.team.astype(int)).sum().reindex([0, 1], fill_value=0.0)
+    return 100 * d.loc[0] / max(d.sum(), 1e-9)
 
 OUTSIDE_M = 1.0       # a track more than this far outside the lines...
 OUTSIDE_SHARE = 0.5   # ...for this share of its rows is a coach or substitute by the bench, not a player
@@ -68,8 +76,9 @@ def analyse(df, cam_df, C, colors, out, light="Team B", dark="Team A", video=Non
     dead = E.dead_intervals(goal_list, df)
     poss = E.possession_by_shape(df, dead) if cam_df is not None else None
     # shape needs 6+ outfield players per team in view: small-sided games and tight cameras rarely have that
-    if poss is None or (poss.t1 - poss.t0).sum() < SHAPE_MIN_COVER * end_t:
-        poss = E.possession_timeline(segs, end_t, dead)
+    touch_poss = E.possession_timeline(segs, end_t, dead)
+    if poss is None or (poss.t1 - poss.t0).sum() < SHAPE_MIN_COVER * end_t or abs(_share0(poss) - _share0(touch_poss)) > SHAPE_MAX_GAP:
+        poss = touch_poss
     ev.to_csv(out / "events.csv", index=False)
     if cam_df is not None:   # pitch coordinates: shots from geometry, no goal detector needed
         shot_list = G.shots_metres(df, segs, goal_list, cam_df, C)
