@@ -22,4 +22,18 @@ assert np.abs(np.diff(u)).max() < 60                                 # no jumps
 df2 = df[~((df.kind == "ball") & (df.t > 5))]
 u2 = np.array(F.track(df2, 5000, 1600))[:, 1] * 5000
 assert abs(u2[int(7 / 0.5)] - 1500) < 120 and abs(u2[-1] - 1045) < 60 and np.abs(np.diff(u2)).max() < 60
+# lost at u=1500 (t 3-7 s), found again at u=2500: the view is already heading there during the gap, not to the players
+rows3 = [r for r in rows if r["kind"] == "player"]
+for k in range(400):
+    t = k / 20
+    if t < 3 or t >= 7:
+        x = 1500 if t < 3 else 2500
+        rows3.append(dict(t=t, kind="ball", x0=x - 5, x1=x + 5, y0=330, y1=340, px=49.5 if t < 3 else 52, py=30.5))
+for r in rows3:   # players near the ball's place, so it counts
+    if r["kind"] == "player" and r["t"] >= 7:
+        r.update(px=r["px"] + 3)
+P3 = np.array(F.track(pd.DataFrame(rows3), 5000, 1600))
+u3 = P3[:, 1] * 5000
+assert u3[int(6 / 0.5)] > u3[int(3 / 0.5)] + 300, (u3[6], u3[12])   # moving towards where it's found next
+assert np.abs(np.diff(u3)).max() < 260                                # by panning, not cutting
 print("ok")

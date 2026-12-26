@@ -393,7 +393,7 @@ def tracking(match_id: int, t0: float = Query(0, ge=0), t1: float = Query(60, ge
     return dict(t0=t0, t1=t1, frames=frames)
 
 
-FOCUS_VERSION = 2   # bump when gegen.follow changes: cached focus.json files are recomputed
+FOCUS_VERSION = 3   # bump when gegen.follow changes: cached focus.json files are recomputed
 
 
 @app.get("/api/matches/{match_id}/focus")

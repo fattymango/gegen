@@ -2,15 +2,17 @@
 
 The ball is seen about half the time, and the players' middle is ~20 m from it on average: switching between the two
 made the view jump back and forth. Instead: follow a ball near a player; when it's lost, stay where it was for a few
-seconds (it's usually still there, hidden by a player), then drift towards the players; and move smoothly.
+seconds' look ahead or back (favouring where it turns up next: a ball out of play or hidden comes back near there), and
+only drift towards the players when it's gone longer; and move smoothly.
 """
 import numpy as np
 import pandas as pd
 
 STEP_S = 0.5
 BALL_NEAR_M = 15.0   # a "ball" further than this from every player is a stray (spare ball, white boot): not followed
-HOLD_S = 3.0         # a lost ball is looked for where it was this long...
-DRIFT_S = 4.0        # ...then the view drifts to the players' middle with this time constant
+LOOK_S = 5.0         # a lost ball: aim where it is found next, if within this many seconds (the view is made after the
+                     # match, so it can look ahead), else where it was last seen this recently...
+DRIFT_S = 4.0        # ...else drift from there to the players' middle with this time constant
 SMOOTH_S = 1.0       # time constant of the camera's own movement (both ways in time: no lag)
 MAX_PAN = 0.1        # share of the picture's width (and height) the view moves per second at most: it pans, never cuts
 
@@ -52,22 +54,30 @@ def track(df, w, h, step=STEP_S):
     c = pl.groupby(np.round(pl.t / step).astype(int))[["u", "v"]].median()
     c = c.reindex(range(len(grid))).interpolate(limit_direction="both")
     out = np.zeros((len(grid), 2))
-    last, age = None, np.inf
+    seen = np.array(sorted(b.index))
+    look = int(round(LOOK_S / step))
     for i in range(len(grid)):
-        crowd = c.iloc[i].values
-        crowd = None if np.isnan(crowd).any() else crowd   # no players anywhere in the match
         if i in b.index:
-            last, age = b.loc[i].values, 0.0
-            out[i] = last
+            out[i] = b.loc[i].values
             continue
-        age += step
-        if last is None:
-            out[i] = crowd if crowd is not None else (w / 2, h / 2)
-        elif age <= HOLD_S or crowd is None:
-            out[i] = last
-        else:   # drift from where the ball was lost to the players
-            k = 1 - np.exp(-(age - HOLD_S) / DRIFT_S)
-            out[i] = last + k * (crowd - last)
+        k = np.searchsorted(seen, i)
+        nxt = seen[k] if k < len(seen) and seen[k] - i <= look else None
+        prv = seen[k - 1] if k > 0 and i - seen[k - 1] <= look else None
+        if nxt is not None:   # favour where it turns up next
+            out[i] = b.loc[nxt].values
+            continue
+        if prv is not None:
+            out[i] = b.loc[prv].values
+            continue
+        crowd = c.iloc[i].values
+        if np.isnan(crowd).any():   # no players anywhere in the match
+            crowd = np.array([w / 2, h / 2])
+        if k == 0:   # before the first ball: the players
+            out[i] = crowd
+            continue
+        last, age = b.loc[seen[k - 1]].values, (i - seen[k - 1]) * step   # gone a while: drift to the players
+        f = 1 - np.exp(-(age - LOOK_S) / DRIFT_S)
+        out[i] = last + f * (crowd - last)
     out[:, 0] = _limit(_smooth(out[:, 0], step, SMOOTH_S), step, MAX_PAN * w)
     out[:, 1] = _limit(_smooth(out[:, 1], step, SMOOTH_S), step, MAX_PAN * h)
     return [[round(float(t), 2), round(float(u / w), 4), round(float(v / h), 4)] for t, (u, v) in zip(grid, out)]
