@@ -170,15 +170,42 @@ def chains(c, to_metres, dt):
     return c
 
 
-def _median(frames):
-    """Per-pixel median of a stack of grey frames (on the GPU when there is one: ~50x faster at 4080 x 912)."""
+def _median(frames, masks=None, gpu=True):
+    """Per-pixel median of a stack of grey frames, leaving out masked pixels (detected players: one standing still
+    for half the span otherwise became 'background', and the grass he left looked like a player for seconds).
+    Pixels masked in every frame take the plain median. On the GPU when there is one (~50x faster at 4080 x 912)."""
     try:
         import torch
-        if torch.cuda.is_available():
-            return torch.from_numpy(np.stack(frames)).cuda().median(0).values.cpu().numpy()
+        if gpu and torch.cuda.is_available():
+            x = torch.from_numpy(np.stack(frames)).cuda()
+            plain = x.median(0).values
+            if masks is None:
+                return plain.cpu().numpy()
+            xf = x.float()
+            xf[torch.from_numpy(np.stack(masks)).cuda()] = float("nan")
+            m = xf.nanmedian(0).values
+            return torch.where(torch.isnan(m), plain.float(), m).round().byte().cpu().numpy()
     except ImportError:
         pass
-    return np.median(np.stack(frames), 0).astype(np.uint8)
+    x = np.stack(frames)
+    plain = np.median(x, 0)
+    if masks is None:
+        return plain.astype(np.uint8)
+    xf = np.where(np.stack(masks), np.nan, x.astype(np.float32))
+    with np.errstate(all="ignore"):
+        import warnings
+        warnings.simplefilter("ignore", RuntimeWarning)
+        m = np.nanmedian(xf, 0)
+    return np.where(np.isnan(m), plain, m).round().astype(np.uint8)
+
+
+def box_mask(shape, boxes, grow=0.2):
+    """Where the detected players are (boxes widened a little: arms, legs, the shadow at their feet)."""
+    m = np.zeros(shape, bool)
+    for x0, y0, x1, y1 in np.asarray(boxes, float).reshape(-1, 4):
+        dw, dh = grow * (x1 - x0), 0.5 * grow * (y1 - y0)
+        m[max(0, int(y0 - dh)):int(y1 + dh) + 1, max(0, int(x0 - dw)):int(x1 + dw) + 1] = True
+    return m
 
 
 SHIRT_DIFF = 15      # a torso pixel this different from the background is the player's own (shirt colours)
@@ -211,7 +238,7 @@ class Scanner:
         self.stride = stride
         self.ring = deque(maxlen=int(BG_SPAN_S / BG_STEP_S) + 1)
         self.bg = None
-        self.med = _median if gpu else (lambda fr: np.median(np.stack(fr), 0).astype(np.uint8))
+        self.med = lambda fr, ms=None: _median(fr, ms, gpu)
 
     def wants(self, i):
         return i % self.stride == 0 or i % self.sample == 0
@@ -220,9 +247,9 @@ class Scanner:
         """Frame i (grey picture; frame() gives its BGR picture when needed): (ball blob rows, {row id: shirt Lab}
         for the boxes, missed silhouettes). emit=False only warms the background up."""
         if i % self.sample == 0:
-            self.ring.append(grey)
+            self.ring.append((grey, box_mask(grey.shape, boxes if boxes is not None else np.zeros((0, 4)))))
         if self.ring and (self.bg is None or i % self.every == 0):
-            self.bg = self.med(list(self.ring))
+            self.bg = self.med([g for g, _ in self.ring], [m for _, m in self.ring])
         rows, lab, found = [], {}, []
         if not emit or i % self.stride or len(self.ring) < 3:
             return rows, lab, found

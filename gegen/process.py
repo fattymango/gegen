@@ -494,7 +494,7 @@ class Runner:
         """One GPU pass (gegen.onepass: each frame read once, TensorRT detector, ball and missed-player pass beside it),
         then tracking in metres and events. Without an NVIDIA card: gegen.run's own detection (slower)."""
         info = self.job["video_info"]
-        tiles = "3" if info["width"] > 2.5 * info["height"] else "1"
+        tiles = "3" if info["width"] >= 2 * info["height"] else "1"   # panoramas (2:1 and wider); 16:9 cameras: one
         if onepass_ok() and not (self.run_dir / "detections.parquet").exists():
             weights = self.root / "models" / "football" / "gegen-detector.pth"
             args = ["-m", "gegen.onepass", self.run_dir / "pano_fit.json", self.job["run"], "--pano-in", self.job["video"],

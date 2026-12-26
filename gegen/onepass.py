@@ -112,8 +112,11 @@ def run(rig, videos, out_dir, pano_out=None, start=0.0, dur=60.0, offsets=None, 
     first = -int(round(warm * fps))
     first -= first % sc.sample
     for i in range(first, 0, sc.sample):   # warm the background up on frames before the start (a file: its first seconds)
-        g = cv2.cvtColor(_bgr(stitch([start + (i - first if pano_in else i) / fps]))[0], cv2.COLOR_BGR2GRAY)
-        sc.step(i, g, None, emit=False)
+        x = stitch([start + (i - first if pano_in else i) / fps])
+        f = _bgr(x)[0]
+        rows = frame_rows(i, f, infer(x)[0], ids, lo)   # its players stay out of the background, as in the pass
+        boxes = np.array([(r["x0"], r["y0"], r["x1"], r["y1"]) for r in rows if r["kind"] == "player"]).reshape(-1, 4)
+        sc.step(i, cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), None, boxes=boxes, emit=False)
     T["look"] = time.time() - T["start"] - T["setup"]
 
     # CPU side, in order, beside the GPU: detection rows, shirt colours, ball blobs, missed silhouettes

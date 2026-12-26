@@ -246,7 +246,7 @@ def pano_for(rig, scale=1.0, margin_deg=3.0, head_m=2.2):
     """The panorama that just holds the pitch (and the heads of players on the far touchline), at the lenses'
     own resolution (fisheye focal length = px per radian) times scale."""
     C, L, W = np.asarray(rig["C"], float), rig["L"], rig["W"]
-    margin_deg = rig.get("margin_deg", margin_deg)   # wider for a rough fit, so the pitch ends aren't cut off
+    side_deg = rig.get("margin_deg", margin_deg)   # wider sideways for a rough fit, so the pitch ends aren't cut off
     f = scale * np.mean([v["K"][0][0] for v in rig["lenses"].values()])
     edge = np.vstack([_dense(np.array(pl, float), 1.0) for pl in ([(0, 0), (L, 0)], [(L, 0), (L, W)], [(L, W), (0, W)], [(0, W), (0, 0)])])
     mid = np.arctan2(W / 2 - C[1], L / 2 - C[0])
@@ -256,7 +256,8 @@ def pano_for(rig, scale=1.0, margin_deg=3.0, head_m=2.2):
     m = np.radians(margin_deg)
     el_top = np.arctan2(-C[2] - head_m, r).min() - m
     el_bot = min(np.arctan2(-C[2], r).max() + m, np.radians(85))
-    phi0, phi1 = az.min() - m, az.max() + m
+    phi0, phi1 = az.min() - np.radians(side_deg), az.max() + np.radians(side_deg)   # (top and bottom stay tight: sky and
+    # the ground under the mast are pixels every later step pays for)
     return Pano(np.r_[C, f, phi0, el_top, round((phi1 - phi0) * f / 16) * 16, round((el_bot - el_top) * f / 16) * 16, mid])
 
 
