@@ -242,6 +242,12 @@ def extend_pieces(df, dets, cam_df, C, max_s=EXTEND_S, thr=EXTEND_IOU, L=105.0, 
     n = pd.DataFrame(new)
     xy = P.to_metres(n.t.values, n.x.values, n.y1.values, cam_df, C)
     n["px"], n["py"] = xy[:, 0], xy[:, 1]
+    if "rig" in cam_df:   # whole pitch in view: a new piece living by a touchline is bench staff, as in roles (a coach in
+        from .roles import WHOLE_LINE_M   # a dark top took a team's kit colour and got a dot on the far line)
+        by_line = ((n.py < WHOLE_LINE_M) | (n.py > P.W - WHOLE_LINE_M)).groupby(n.id).transform("mean")
+        n = n[(by_line < 0.5) | (n.id < ORPHAN_ID0)]
+        if n.empty:
+            return df
     return pd.concat([df, n[df.columns.intersection(n.columns)]], ignore_index=True).sort_values(["t", "id"]).reset_index(drop=True)
 
 
@@ -512,6 +518,13 @@ def drawn(df, tl, L=105.0, W=68.0):
     d = d[d.px.between(-DRAW_OFF_M, L + DRAW_OFF_M) & d.py.between(-DRAW_OFF_M, W + DRAW_OFF_M)]
     d = d.sort_values("n", ascending=False)
     d.loc[(d.person >= 0) & d.duplicated(["person", "t"]), "person"] = -1   # a name on two boxes: the longer piece keeps it
+    if df[df.kind == "player"].groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS:
+        # whole-pitch view: a dot mostly without a player's name, living by a touchline, is bench staff (coaches in dark
+        # tops took a team's kit colour: dots on the far line all match on the two-lens Vole clip)
+        from .roles import WHOLE_LINE_M
+        g = d.assign(line=(d.py < WHOLE_LINE_M) | (d.py > W - WHOLE_LINE_M), named=d.person >= 0).groupby("piece")
+        staff = g.line.transform("mean").ge(0.5) & g.named.transform("mean").lt(0.5)   # (a name can land on him briefly)
+        d = d[~staff]
     role = tl.groupby("person").role.first()
     frame = pd.concat([df[["t", "frame"]], tl[["t", "frame"]]]).groupby("t").frame.first()
     d = d.assign(frame=frame.reindex(d.t).values, role=d.person.map(role).fillna(-1).astype(int), seen=True, hide=False,
