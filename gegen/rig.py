@@ -246,6 +246,7 @@ def pano_for(rig, scale=1.0, margin_deg=3.0, head_m=2.2):
     """The panorama that just holds the pitch (and the heads of players on the far touchline), at the lenses'
     own resolution (fisheye focal length = px per radian) times scale."""
     C, L, W = np.asarray(rig["C"], float), rig["L"], rig["W"]
+    margin_deg = rig.get("margin_deg", margin_deg)   # wider for a rough fit, so the pitch ends aren't cut off
     f = scale * np.mean([v["K"][0][0] for v in rig["lenses"].values()])
     edge = np.vstack([_dense(np.array(pl, float), 1.0) for pl in ([(0, 0), (L, 0)], [(L, 0), (L, W)], [(L, W), (0, W)], [(0, W), (0, 0)])])
     mid = np.arctan2(W / 2 - C[1], L / 2 - C[0])
