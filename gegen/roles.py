@@ -101,6 +101,8 @@ def mark_keepers(df):
 LINESMAN_M = 2.5         # a linesman lives on a touchline: within this many metres of it, or outside...
 LINESMAN_SHARE = 0.85    # ...for this share of a long track (wingers visit the line, they don't live on it)
 LINESMAN_MIN_ROWS = 150  # ~10 s at 15 analysed fps
+WHOLE_LINE_M = 5.0       # whole-pitch views: the band is wider, since at the far touchline a pixel is ~0.5 m deep and
+                         # coaches at the benches mapped 3-4 m inside it (two-lens Vole clip: dots on the board)
 OWN_KIT_RATIO = 0.5      # a shirt this much closer to its team's kit than to the other's is clearly that team: not an official
 OFFICIAL_RATIO = 0.7     # a shirt this much closer to the linesmen's colour than to either kit is an official (one kit for all)
 REF_OVERLAP = 0.1        # ...but there is one referee: a track overlapping a more referee-like one for longer than this share is a player
@@ -160,6 +162,7 @@ def mark_officials(df):
     clearly_team = own < OWN_KIT_RATIO * other
     on_line = ((p.py < LINESMAN_M) | (p.py > W - LINESMAN_M)).groupby(p.id).mean().reindex(shirt.index)
     if p.groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS:   # whole pitch in view all match (gegen.rig)
+        on_line = ((p.py < WHOLE_LINE_M) | (p.py > W - WHOLE_LINE_M)).groupby(p.id).mean().reindex(shirt.index)
         ids = whole_pitch_officials(p, shirt, team, n, on_line, kits)
         m = df.id.isin(ids) & (df.kind == "player") & ~df.keeper
         df.loc[m, "team"], df.loc[m, "official"] = -1, True
