@@ -68,7 +68,7 @@ BALL_FAR_BOOST = 1.5           # ...a right-sized detection's confidence is rais
 BALL_BOOST_MAX = 0.5
 
 
-def ball_sized(cands, size):
+def ball_sized(cands, size, on=None):
     """The detector's ball candidates judged by size for their place: wrong-sized ones dropped (a head, a light, a
     ball-like patch far bigger or smaller than a ball there); right-sized ones where the ball is a few pixels get a
     confidence boost, since that is where the detector is least sure. Motion candidates are already size-checked."""
@@ -76,6 +76,8 @@ def ball_sized(cands, size):
     e = at(size, (c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2)
     ratio = np.maximum(c.x1 - c.x0, c.y1 - c.y0) / np.maximum(e, 0.5)
     keep = (e > 0) & (ratio >= BALL_SIZE_RANGE[0]) & (ratio <= BALL_SIZE_RANGE[1])
+    if on is not None:   # on the pitch (2 m margin): a spectator's bald head by the touchline passed the size test and
+        keep &= at(on.astype(np.float32), (c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2) > 0.5   # took the ball path through a shot
     far = keep & (e <= BALL_FAR_PX)
     c.loc[far, "conf"] = np.minimum(c.loc[far, "conf"] * BALL_FAR_BOOST, np.maximum(c.loc[far, "conf"], BALL_BOOST_MAX))
     return c[keep]

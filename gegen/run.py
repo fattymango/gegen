@@ -235,9 +235,9 @@ def main():
     if cam_df is not None and (a.out / "ball_motion.parquet").exists():   # fixed camera: small moving blobs are ball candidates too
         from .fgball import ball_sized, expected
         from .rig import Pano
-        size, _, _ = expected(Pano(C), P.L, P.W)
+        size, on, _ = expected(Pano(C), P.L, P.W)
         is_c = dets.kind == "ball_cand"   # ...and the detector's own ball guesses must be a ball's size for where they are
-        dets = pd.concat([dets[~is_c], ball_sized(dets[is_c], size), pd.read_parquet(a.out / "ball_motion.parquet")], ignore_index=True)
+        dets = pd.concat([dets[~is_c], ball_sized(dets[is_c], size, on), pd.read_parquet(a.out / "ball_motion.parquet")], ignore_index=True)
     df, centers = build_tracks(dets, players, cam_df, C)
     df.to_parquet(a.out / "tracks.parquet")
     colors = [R.lab_to_hex(c) for c in centers]
