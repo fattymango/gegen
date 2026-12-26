@@ -18,7 +18,7 @@ const PROMPT_AFTER_S = 2.5   // ask about an unreviewed shot once it has played 
 const PROMPT_WINDOW_S = 4    // ...if playback passes through this window after it (seeking far past it doesn't ask)
 // Follow view: the panorama shown this many times the player's height, more when the play is far away (it looks
 // smaller there), as a camera operator zooms: from the play's height in the picture (0 = top)
-const followZoom = (fy: number) => Math.min(3, Math.max(1.6, 3.2 - 3 * fy))
+const followZoom = (fy: number) => Math.min(2.5, Math.max(1.6, 3.2 - 3 * fy))   // (3x lost the ball on long passes)
 
 const Ico = ({ d, fill }: { d: string; fill?: boolean }) => (
   <svg className="i" viewBox="0 0 16 16" aria-hidden style={fill ? { fill: 'currentColor', stroke: 'none' } : undefined}><path d={d} /></svg>

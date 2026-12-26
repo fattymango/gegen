@@ -1,171 +1,73 @@
-"""Follow the camera through the whole match from the automatic pitch fit, without frame-to-frame drift.
+"""Where a virtual camera operator would point, for the Follow view of a camera that never moves.
 
-autofit gives one fixed camera position (Veo / tripod) and the pitch size. Here every probed second's named pitch
-keypoints give that second's camera rotation + zoom directly (4 numbers, position held fixed), so errors can't pile
-up the way chained frame-to-frame tracking does on faint lines. Seconds without enough keypoints are filled by
-interpolating between neighbours (up to MAX_GAP_S); longer gaps are marked lost.
-
-Writes RUN/camera.parquet (t, rx, ry, rz, f, cost), RUN/camera_C.npy and RUN/pitch.json, the format run.py reads.
-Usage: python -m gegen.follow AUTOFIT.pkl KP.pkl VIDEO RUN_DIR
+The ball is seen about half the time, and the players' middle is ~20 m from it on average: switching between the two
+made the view jump back and forth. Instead: follow a ball near a player; when it's lost, stay where it was for a few
+seconds (it's usually still there, hidden by a player), then drift towards the players; and move smoothly.
 """
-import json
-import os
-import pickle
-import sys
-from pathlib import Path
-
-import cv2
 import numpy as np
 import pandas as pd
-from scipy.optimize import least_squares
 
-from . import anysize as A, pitch as P
-
-STEP_S = 0.2
-MAX_GAP_S = 6.0
-MAX_ERR_PX = float(os.environ.get("GEGEN_FOLLOW_MAX_ERR", 20.0))
-MIN_PTS = int(os.environ.get("GEGEN_FOLLOW_MIN_PTS", 4))
-FAR_ONLY = os.environ.get("GEGEN_FOLLOW_FAR", "0") == "1"
-KEYPOINTS_ONLY = os.environ.get("GEGEN_FOLLOW_KP_ONLY") == "1"
-LINE_CHECK = os.environ.get("GEGEN_FOLLOW_CHECK", "0") == "1"   # on OFFSIDE it cut coverage without removing the wrong frames (those come from the line follower)
-LINE_OK = 9.0   # line-fit cost (half-res px) at or below which a second counts as followed
+STEP_S = 0.5
+BALL_NEAR_M = 15.0   # a "ball" further than this from every player is a stray (spare ball, white boot): not followed
+HOLD_S = 3.0         # a lost ball is looked for where it was this long...
+DRIFT_S = 4.0        # ...then the view drifts to the players' middle with this time constant
+SMOOTH_S = 1.0       # time constant of the camera's own movement (both ways in time: no lag)
+MAX_PAN = 0.1        # share of the picture's width (and height) the view moves per second at most: it pans, never cuts
 
 
-def solve(cam, X, U, p0):
-    def res(p):
-        uv, ok = cam.project(p, X)
-        return np.where(ok[:, None], uv - U, 200).ravel()
-    r = least_squares(res, p0, loss="soft_l1", f_scale=6.0, max_nfev=200)
-    e = np.linalg.norm(r.fun.reshape(-1, 2), axis=1)
-    return r.x, e
+def _smooth(x, step, tau):
+    """Zero-phase exponential smoothing (forward, then backward) of a 1-D series."""
+    a = 1 - np.exp(-step / tau)
+    y = x.copy()
+    for i in range(1, len(y)):
+        y[i] = y[i - 1] + a * (y[i] - y[i - 1])
+    for i in range(len(y) - 2, -1, -1):
+        y[i] = y[i + 1] + a * (y[i] - y[i + 1])
+    return y
 
 
-def pnp_inits(X, U, size):
-    """Rotation + focal starting points from planar PnP at a few focal lengths (position solved freely here; the
-    caller then refits with the fixed camera position)."""
-    w, h = size
-    X3 = np.c_[X, np.zeros(len(X))]
-    out = []
-    for f in (700, 1000, 1400, 2000, 2800, 4000):
-        K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1.0]])
-        ok, rv, tv = cv2.solvePnP(X3, U, K, None, flags=cv2.SOLVEPNP_IPPE)
-        if ok:
-            out.append(np.r_[rv.ravel(), f])
-    return out
+def _limit(x, step, vmax):
+    """Cap the change per step at vmax * step (forward, then backward, so neither end lags)."""
+    y = x.copy()
+    d = vmax * step
+    for i in range(1, len(y)):
+        y[i] = y[i - 1] + np.clip(y[i] - y[i - 1], -d, d)
+    for i in range(len(y) - 2, -1, -1):
+        y[i] = y[i + 1] + np.clip(y[i] - y[i + 1], -d, d)
+    return y
 
 
-def main():
-    fit_path, kp_path, video, run = sys.argv[1:5]
-    run = Path(run)
-    r = pickle.load(open(fit_path, "rb"))
-    s = r["s"] or 1.0
-    q = r["q"] * s                        # metres
-    C = np.asarray(r["C"]) * s
-    cap = cv2.VideoCapture(video)
-    size = (int(cap.get(3)), int(cap.get(4)))
-    dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / cap.get(cv2.CAP_PROP_FPS)
-    cam = P.Camera(C, size)
-    probes = pickle.load(open(kp_path, "rb"))
-    fit_t = np.array(r["t"])
-    P.set_pitch(q[0], q[1], dict(box_d=q[5], box_w=q[6], gbox_d=q[3], gbox_w=q[4], circle_r=q[7], spot=q[5] * 11 / 16.5, goal_w=q[2]))
-    P.find_static(video)
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    kp_at = {round(t, 1): kps for t, kps in probes}
-    rows, prev = [], None
-    for t in sorted(kp_at):
-        if not KEYPOINTS_ONLY and False:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
-            ok, img = cap.read()
-            if not ok:
-                continue
-        starts = []
-        kps = kp_at[t]
-        if FAR_ONLY:   # near-side points are mostly mislabelled for a camera on the near touchline
-            kps = {k: v for k, v in kps.items() if k <= 57 and A._KP[k - 1][1] <= 35.0}
-        obs = A._obs(kps)
-        if len(obs) >= MIN_PTS:   # this second's own keypoints
-            X = np.array([f(q) for f, _, _ in obs], float)
-            U = np.array([np.array(u) for _, u, _ in obs], float)
-            inits = ([prev] if prev is not None else []) + [r["ps"][int(np.argmin(np.abs(fit_t - t)))]] + pnp_inits(X, U, size)
-            best = None
-            for p0 in inits:
-                p0 = np.asarray(p0, float)
-                if not np.isfinite(p0).all():
-                    continue
-                try:
-                    p_, e_ = solve(cam, X, U, p0)
-                except ValueError:
-                    continue
-                if best is None or np.median(e_) < np.median(best[1]):
-                    best = (p_, e_)
-            p, e = best
-            keep = e < 3 * max(np.median(e), 2.0)
-            if keep.sum() >= MIN_PTS and keep.sum() < len(keep):
-                p, e = solve(cam, X[keep], U[keep], p)
-            if np.median(e) <= MAX_ERR_PX and 100 < p[3] < 20000:
-                starts.append(p)
-        if KEYPOINTS_ONLY:
-            if starts:
-                c = 10.0
-                if LINE_CHECK:   # does this second's camera put the pitch on the painted lines?
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
-                    ok, img = cap.read()
-                    if ok:
-                        from .autofit import pitch_only
-                        mask = pitch_only(P.line_mask(img), cam.H(starts[0]), q)
-                        dt = cv2.distanceTransform(1 - mask, cv2.DIST_L2, 3)
-                        ys, xs = np.nonzero(mask)
-                        sel = np.random.default_rng(0).choice(len(xs), min(len(xs), 2000), replace=False) if len(xs) else []
-                        mp = np.c_[xs[sel], ys[sel]] if len(xs) else np.zeros((0, 2), int)
-                        c = float(P.chamfer(cam, starts[0], dt, mp))
-                if c <= P.RELOC_COST:
-                    rows.append((t, *starts[0], c))
-                prev = starts[0]
+def track(df, w, h, step=STEP_S):
+    """tracks.parquet rows (t, kind, x0..y1 in px, px, py in metres) -> [[t, x, y], ...] as shares of width / height."""
+    df = df.assign(u=(df.x0 + df.x1) / 2, v=(df.y0 + df.y1) / 2)
+    pl = df[df.kind == "player"]
+    ball = df[df.kind == "ball"].drop_duplicates("t")
+    if len(ball) and "px" in df:   # only a ball some player is near
+        near = pl[["t", "px", "py"]].merge(ball[["t", "px", "py"]], on="t", suffixes=("", "_b"))
+        dmin = np.hypot(near.px - near.px_b, near.py - near.py_b).groupby(near.t).min()
+        ball = ball[ball.t.map(dmin).le(BALL_NEAR_M)]
+    end = df.t.max() if len(df) else 0.0
+    grid = np.arange(0.0, end + step, step)
+    b = ball.groupby(np.round(ball.t / step).astype(int))[["u", "v"]].median()
+    c = pl.groupby(np.round(pl.t / step).astype(int))[["u", "v"]].median()
+    c = c.reindex(range(len(grid))).interpolate(limit_direction="both")
+    out = np.zeros((len(grid), 2))
+    last, age = None, np.inf
+    for i in range(len(grid)):
+        crowd = c.iloc[i].values
+        crowd = None if np.isnan(crowd).any() else crowd   # no players anywhere in the match
+        if i in b.index:
+            last, age = b.loc[i].values, 0.0
+            out[i] = last
             continue
-        if prev is not None:
-            starts.append(prev)   # the previous second's camera
-        if not starts:
-            continue
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
-        ok, img = cap.read()
-        if not ok:
-            continue
-        mask = P.line_mask(img)
-        best = None
-        for p0 in starts:   # snap to the painted lines: rotation + zoom only, position fixed
-            p, c = P.fit(cam, np.asarray(p0, float), mask)
-            if best is None or c < best[1]:
-                best = (p, c)
-        p, c = best
-        if c <= LINE_OK:
-            rows.append((t, *p, c))
-            prev = p
-        elif starts and len(obs) >= MIN_PTS:
-            prev = starts[0]   # keep following from the keypoints even if the lines are weak here
-    if len(rows) < 5:
-        print("too few followed seconds", flush=True)
-        return
-    k = pd.DataFrame(rows, columns=["t", "rx", "ry", "rz", "f", "err"]).sort_values("t")   # err = line-fit cost
-    grid = np.arange(0, dur, STEP_S)
-    out = pd.DataFrame({"t": grid})
-    for c in ("rx", "ry", "rz", "f", "err"):
-        out[c] = np.interp(grid, k.t, k[c])
-    # distance to the nearest followed second: interpolation only bridges short gaps
-    near = np.abs(grid[:, None] - k.t.values[None]).min(1)
-    gap = np.zeros(len(grid))
-    idx = np.searchsorted(k.t.values, grid)
-    lo = k.t.values[np.clip(idx - 1, 0, len(k) - 1)]
-    hi = k.t.values[np.clip(idx, 0, len(k) - 1)]
-    gap = np.where((grid >= k.t.values[0]) & (grid <= k.t.values[-1]), hi - lo, np.inf)
-    out["cost"] = np.where((gap <= MAX_GAP_S) | (near <= 0.6), out.err, 99.0)
-    out[["t", "rx", "ry", "rz", "f", "cost"]].to_parquet(run / "camera.parquet")
-    np.save(run / "camera_C.npy", C)
-    marks = dict(box_d=float(q[5]), box_w=float(q[6]), gbox_d=float(q[3]), gbox_w=float(q[4]), circle_r=float(q[7]),
-                 spot=float(q[5]) * 11 / 16.5, goal_w=float(q[2]))
-    json.dump(dict(L=float(q[0]), W=float(q[1]), marks=marks), open(run / "pitch.json", "w"))
-    print(f"followed {len(k)} seconds of {len(probes)} probed; lost share {(out.cost > P.RELOC_COST).mean():.1%}; "
-          f"median line-fit cost {k.err.median():.1f}", flush=True)
-
-
-if __name__ == "__main__":
-    main()
+        age += step
+        if last is None:
+            out[i] = crowd if crowd is not None else (w / 2, h / 2)
+        elif age <= HOLD_S or crowd is None:
+            out[i] = last
+        else:   # drift from where the ball was lost to the players
+            k = 1 - np.exp(-(age - HOLD_S) / DRIFT_S)
+            out[i] = last + k * (crowd - last)
+    out[:, 0] = _limit(_smooth(out[:, 0], step, SMOOTH_S), step, MAX_PAN * w)
+    out[:, 1] = _limit(_smooth(out[:, 1], step, SMOOTH_S), step, MAX_PAN * h)
+    return [[round(float(t), 2), round(float(u / w), 4), round(float(v / h), 4)] for t, (u, v) in zip(grid, out)]
