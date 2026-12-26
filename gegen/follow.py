@@ -1,18 +1,18 @@
 """Where a virtual camera operator would point, for the Follow view of a camera that never moves.
 
-The ball is seen about half the time, and the players' middle is ~20 m from it on average: switching between the two
-made the view jump back and forth. Instead: follow a ball near a player; when it's lost, stay where it was for a few
-seconds' look ahead or back (favouring where it turns up next: a ball out of play or hidden comes back near there), and
-only drift towards the players when it's gone longer; and move smoothly.
+The ball path alone is too unreliable to steer by (seen about half the time; strays, boots and motion blobs in
+between): following it, or looking ahead for it, kept showing empty grass. The view frames the play instead: the
+middle of the players, weighted towards where they crowd together, pulled halfway to the ball when the ball moves like
+one and is among players. It pans smoothly, never cuts. Scored on the two-lens Vole clip by players and steady balls
+kept in view (gegen eval in the commit message).
 """
 import numpy as np
-import pandas as pd
 
 STEP_S = 0.5
-BALL_NEAR_M = 15.0   # a "ball" further than this from every player is a stray (spare ball, white boot): not followed
-LOOK_S = 5.0         # a lost ball: aim where it is found next, if within this many seconds (the view is made after the
-                     # match, so it can look ahead), else where it was last seen this recently...
-DRIFT_S = 4.0        # ...else drift from there to the players' middle with this time constant
+CROWD_M = 15.0       # a player's weight: (players within this many metres of him)^2, so the crowd around the ball counts
+BALL_NEAR_M = 10.0   # the ball pulls the view only with at least BALL_NEAR_N players this close to it...
+BALL_NEAR_N = 2
+BALL_W = 0.5         # ...this far from the crowd's middle towards the ball
 SMOOTH_S = 1.0       # time constant of the camera's own movement (both ways in time: no lag)
 MAX_PAN = 0.1        # share of the picture's width (and height) the view moves per second at most: it pans, never cuts
 
@@ -40,44 +40,35 @@ def _limit(x, step, vmax):
 
 
 def track(df, w, h, step=STEP_S):
-    """tracks.parquet rows (t, kind, x0..y1 in px, px, py in metres) -> [[t, x, y], ...] as shares of width / height."""
-    df = df.assign(u=(df.x0 + df.x1) / 2, v=(df.y0 + df.y1) / 2)
-    pl = df[df.kind == "player"]
-    ball = df[df.kind == "ball"].drop_duplicates("t")
-    if len(ball) and "px" in df:   # only a ball some player is near
-        near = pl[["t", "px", "py"]].merge(ball[["t", "px", "py"]], on="t", suffixes=("", "_b"))
-        dmin = np.hypot(near.px - near.px_b, near.py - near.py_b).groupby(near.t).min()
-        ball = ball[ball.t.map(dmin).le(BALL_NEAR_M)]
+    """tracks.parquet rows (t, kind, team, x0..y1 in px, px, py in metres) -> [[t, x, y], ...] as shares of width /
+    height of the picture."""
+    from .api import steady_ball
+    pl = df[(df.kind == "player") & df.px.notna()]
+    if "team" in pl:
+        pl = pl[pl.team >= 0]   # not officials or staff
+    pl = pl.assign(u=(pl.x0 + pl.x1) / 2, v=pl.y1)   # players by their feet
+    ball = df[(df.kind == "ball") & df.px.notna()].drop_duplicates("t").sort_values("t")
+    ball = ball[steady_ball(ball.t.values, ball.px.values, ball.py.values)]
+    ball = ball.assign(u=(ball.x0 + ball.x1) / 2, v=(ball.y0 + ball.y1) / 2)
     end = df.t.max() if len(df) else 0.0
     grid = np.arange(0.0, end + step, step)
-    b = ball.groupby(np.round(ball.t / step).astype(int))[["u", "v"]].median()
-    c = pl.groupby(np.round(pl.t / step).astype(int))[["u", "v"]].median()
-    c = c.reindex(range(len(grid))).interpolate(limit_direction="both")
+    by_bin = {k: g[["u", "v", "px", "py"]].values for k, g in pl.groupby(np.round(pl.t / step).astype(int))}
+    b = ball.groupby(np.round(ball.t / step).astype(int))[["u", "v", "px", "py"]].median()
     out = np.zeros((len(grid), 2))
-    seen = np.array(sorted(b.index))
-    look = int(round(LOOK_S / step))
+    last = np.array([w / 2, h / 2])
     for i in range(len(grid)):
+        g = by_bin.get(i)
+        if g is None or not len(g):
+            out[i] = last
+            continue
+        d = np.hypot(g[:, 2, None] - g[None, :, 2], g[:, 3, None] - g[None, :, 3])
+        wt = (d < CROWD_M).sum(1).astype(float) ** 2
+        aim = np.average(g[:, :2], axis=0, weights=wt)
         if i in b.index:
-            out[i] = b.loc[i].values
-            continue
-        k = np.searchsorted(seen, i)
-        nxt = seen[k] if k < len(seen) and seen[k] - i <= look else None
-        prv = seen[k - 1] if k > 0 and i - seen[k - 1] <= look else None
-        if nxt is not None:   # favour where it turns up next
-            out[i] = b.loc[nxt].values
-            continue
-        if prv is not None:
-            out[i] = b.loc[prv].values
-            continue
-        crowd = c.iloc[i].values
-        if np.isnan(crowd).any():   # no players anywhere in the match
-            crowd = np.array([w / 2, h / 2])
-        if k == 0:   # before the first ball: the players
-            out[i] = crowd
-            continue
-        last, age = b.loc[seen[k - 1]].values, (i - seen[k - 1]) * step   # gone a while: drift to the players
-        f = 1 - np.exp(-(age - LOOK_S) / DRIFT_S)
-        out[i] = last + f * (crowd - last)
+            r = b.loc[i]
+            if (np.hypot(g[:, 2] - r.px, g[:, 3] - r.py) < BALL_NEAR_M).sum() >= BALL_NEAR_N:
+                aim = aim + BALL_W * (np.array([r.u, r.v]) - aim)
+        out[i] = last = aim
     out[:, 0] = _limit(_smooth(out[:, 0], step, SMOOTH_S), step, MAX_PAN * w)
     out[:, 1] = _limit(_smooth(out[:, 1], step, SMOOTH_S), step, MAX_PAN * h)
     return [[round(float(t), 2), round(float(u / w), 4), round(float(v / h), 4)] for t, (u, v) in zip(grid, out)]
