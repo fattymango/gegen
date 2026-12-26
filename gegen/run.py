@@ -16,6 +16,7 @@ from . import report as R
 
 
 SHAPE_MIN_COVER = 0.3   # share of the match the team-shape possession must cover, else use touches
+CAND_SPOT_CONF = 0.2    # raw ball candidates this sure count for "ball resting on the centre spot" (goals.ball_on_spot)
 SHAPE_MAX_GAP = 25.0    # points: team shape and touches this far apart on the split = shape has broken down (a 5-min
                         # two-lens clip: shape 90/10, touches and passes ~45/55), so go by touches
 
@@ -64,12 +65,12 @@ def build_tracks(dets, players, cam_df=None, C=None):
     return df, centers
 
 
-def analyse(df, cam_df, C, colors, out, light="Team B", dark="Team A", video=None, no_shots=True):
+def analyse(df, cam_df, C, colors, out, light="Team B", dark="Team A", video=None, no_shots=True, cands=None):
     """The cheap stage: touches, goals, events, possession, shots, stats. Writes events.csv, shots.csv, stats.json."""
     from . import pitch as P, roles as RO
     from . import goals as G
     segs = E.touches(df)
-    goal_list = G.goals(G.kickoffs(df), segs, df, C)
+    goal_list = G.goals(G.kickoffs(df, cands), segs, df, C)
     segs = E.live(segs, goal_list, df)
     ev = E.events(segs)
     end_t = df.t.max()
@@ -240,7 +241,15 @@ def main():
     df, centers = build_tracks(dets, players, cam_df, C)
     df.to_parquet(a.out / "tracks.parquet")
     colors = [R.lab_to_hex(c) for c in centers]
-    stats, segs, ev, poss, shots_df, end_t, names = analyse(df, cam_df, C, colors, a.out, a.light_team, a.dark_team, a.video, a.no_shots)
+    cands = None
+    if cam_df is not None:   # the detector's own ball guesses, in metres: kickoffs see a ball resting on the spot by them
+        c = dets[dets.kind == "ball_cand"]
+        c = c if "t" in c else c.assign(t=c.frame / meta["fps"])
+        c = c[c.conf >= CAND_SPOT_CONF] if "conf" in c else c
+        xy = P.to_metres(c.t.values, ((c.x0 + c.x1) / 2).values, ((c.y0 + c.y1) / 2).values, cam_df, C)
+        cands = pd.DataFrame(dict(t=c.t.values, px=xy[:, 0], py=xy[:, 1]))
+    stats, segs, ev, poss, shots_df, end_t, names = analyse(df, cam_df, C, colors, a.out, a.light_team, a.dark_team, a.video,
+                                                            a.no_shots, cands)
 
     summary = None
     if a.summary:

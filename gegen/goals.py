@@ -42,8 +42,9 @@ def motion(df):
     return p.groupby("frame").agg(t=("t", "first"), v=("v", "median")).set_index("t").v
 
 
-def kickoffs(df):
-    """Teams split into their own halves AND everyone standing still (waiting for the whistle)."""
+def kickoffs(df, cands=None):
+    """Teams split into their own halves AND everyone standing still (waiting for the whistle). cands: the detector's
+    raw ball candidates (t, px, py), for the ball resting on the centre spot (ball_on_spot)."""
     p = df[(df.kind == "player") & (df.team >= 0) & ~df.keeper]
     # pitch length when calibrated; otherwise either image axis (side cameras split teams left/right,
     # cameras behind a goal split them top/bottom)
@@ -84,7 +85,7 @@ def kickoffs(df):
     out = [k for k in merged if KICKOFF_MIN_S <= k["t1"] - k["t0"] <= KICKOFF_MAX_S]
     if "px" in df and df.px.notna().any():
         out = [k for k in out if at_centre(k, df) is not False]
-        out += [k for k in ball_on_spot(df) if not any(abs(k["t1"] - o["t1"]) <= 30 for o in out)]
+        out += [k for k in ball_on_spot(df, cands) if not any(abs(k["t1"] - o["t1"]) <= 30 for o in out)]
     return sorted(out, key=lambda k: k["t0"])
 
 
@@ -123,10 +124,15 @@ SPOT_OWN_SHARE = 0.45  # ...and at least this share of each team's outfield play
                        # 0.54+; a ball rolling over the spot in open play: 0.25, 0.40 on the two-lens match)
 
 
-def ball_on_spot(df):
-    """Kickoffs seen from the ball: it rests on the centre spot while the teams stand in opposite halves."""
+def ball_on_spot(df, cands=None):
+    """Kickoffs seen from the ball: it rests on the centre spot while the teams stand in opposite halves. cands: raw
+    ball candidates count too: the ball path can leave a resting ball for a stray candidate elsewhere (full-res
+    two-lens clip: path on the spot 0.3 s of the 2:58 kickoff, the detector's candidates 177-186 s)."""
     from .pitch import L, W
-    b = real_balls(df).sort_values("t")
+    b = real_balls(df)[["t", "px", "py"]]
+    if cands is not None and len(cands):
+        b = pd.concat([b, cands[["t", "px", "py"]]], ignore_index=True)
+    b = b.dropna().sort_values("t")
     b = b[np.hypot(b.px - L / 2, b.py - W / 2) < SPOT_BALL_M]
     p = df[(df.kind == "player") & (df.team >= 0) & ~df.keeper & df.px.notna()]
     sides = own_goals(df) if len(b) else None
