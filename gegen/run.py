@@ -17,8 +17,9 @@ from . import report as R
 
 SHAPE_MIN_COVER = 0.3   # share of the match the team-shape possession must cover, else use touches
 CAND_SPOT_CONF = 0.2    # raw ball candidates this sure count for "ball resting on the centre spot" (goals.ball_on_spot)
-SHAPE_MAX_GAP = 25.0    # points: team shape and touches this far apart on the split = shape has broken down (a 5-min
-                        # two-lens clip: shape 90/10, touches and passes ~45/55), so go by touches
+SHAPE_MAX_GAP = 15.0    # points: team shape and touches this far apart on the split = shape has broken down (a 5-min
+                        # two-lens clip: shape 90/10, touches and passes ~45/55; Vole 1st half: shape 37, touches 58,
+                        # Veo 54, passes 278 v 135), so go by touches. Sunday / Rangers: 5.3 / 1.7 apart
 
 
 def _share0(poss):
