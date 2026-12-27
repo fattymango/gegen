@@ -56,7 +56,9 @@ def build_tracks(dets, players, cam_df=None, C=None):
         balls["decoy"] = False   # fixed ball-like objects were removed before the path was chosen
     df = pd.concat([players, balls], ignore_index=True).sort_values(["frame", "kind"]).reset_index(drop=True)
     df, centers = E.assign_teams(df)
-    if E.KIT_SPLIT:
+    # a fixed camera's tracker already weighs shirt colour every frame: cutting tracks by kit only split one player in
+    # two (two-lens half: 6 of 6 cuts checked were the same player, striped shirts reading as the other kit; 857 -> 206 tracks)
+    if E.KIT_SPLIT and not (cam_df is not None and "rig" in cam_df.columns):
         df, centers = E.assign_teams(E.split_by_kit(df, centers))
     df = E.stitch(df)
     df = E.assign_keepers(df)

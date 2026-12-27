@@ -32,3 +32,24 @@ assert out.groupby("id").size().size == 2, out.id.value_counts()
 mix = pd.crosstab(np.array(truth), got)
 assert (mix.max(1) == mix.sum(1)).all(), mix   # each true player is one track only
 print("ok")
+
+
+def piece(pid, t0, t1, x0, y0, vx, kit):
+    t = np.arange(t0, t1, 0.08)
+    return pd.DataFrame(dict(id=pid, t=t, mx=x0 + vx * (t - t0), my=y0, kit=kit))
+
+
+# link: a piece that ends and one that starts where he was heading join; another team's piece doesn't
+a = piece(0, 0, 5, 0, 10, 3, 0)
+b = piece(1, 6, 9, 18, 10, 3, 0)           # 1 s later, 3 m on: the same player
+c = piece(2, 6, 9, 18, 30, 3, 1)           # other team, far
+o = M.link(pd.concat([a, b, c]))
+assert o[o.id.isin([0, 1])].id.nunique() == 1 and (o.id == 2).sum() == len(c)
+# two players come out of a crowd at the same spot: no join, the breaks stay breaks
+d = piece(3, 6, 9, 18, 10.5, 3, 0)
+o = M.link(pd.concat([a, b, d]))
+assert o.id.nunique() == 3, o.groupby("id").size()
+# the other team's piece in the right place doesn't join either
+e = piece(4, 6, 9, 18, 10, 3, 1)
+assert M.link(pd.concat([a, e])).id.nunique() == 2
+print("ok")
