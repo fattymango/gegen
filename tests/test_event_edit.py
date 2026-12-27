@@ -29,5 +29,11 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError("past the end of the video")
     except HTTPException as x:
         assert x.status_code == 422
+    with db.engine.begin() as c:   # an older database: its turnovers become tackles / interceptions by distance
+        c.exec_driver_sql("PRAGMA user_version = 0")
+        for x1 in (32.0, 36.0, 45.0):
+            c.exec_driver_sql(f"INSERT INTO event (match_id, t, kind, side, from_role, to_role, x0, y0, x1, y1) VALUES ({mid}, 5, 'turnover', 0, -1, -1, 30, 34, {x1}, 34)")
+    db.init()
+    assert [e["kind"] for e in api.events(mid) if e["t"] == 5] == ["tackle", "turnover", "interception"]
     db.engine.dispose()
 print("ok")

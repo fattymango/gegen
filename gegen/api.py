@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from . import db
 from .db import Drawing, Event, Match, Player, Shot, engine
+from .events import TURNOVER_KINDS
 
 app = FastAPI(title="gegen")
 db.init()
@@ -108,7 +109,7 @@ def report(match_id: int, kind: Literal["pdf", "xlsx"]):
     from . import export
     m = match(match_id)
     if kind == "pdf":
-        evs = [e for e in events(match_id) if e["kind"] in PASS_KINDS + ("turnover",) and e["x0"] is not None and e["x1"] is not None]
+        evs = [e for e in events(match_id) if e["kind"] in PASS_KINDS + TURNOVER_KINDS and e["x0"] is not None and e["x1"] is not None]
         maps = {p["id"]: dict(heat=player_heat(p["id"], 42, 28)["cells"],   # the dashboard's 2.5 m zones
                               passes=[e for e in evs if e["side"] == p["side"] and e["from_role"] == p["role"]])
                 for p in m["players"]} if "tactical" in m["media"] else {}
@@ -262,8 +263,9 @@ def _event(e):
                 x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1)
 
 
-# detected: pass, turnover (the side lost the ball), contested (a tackle or 50/50 by the side); the rest a person sets
-EventKind = Literal["pass", "through ball", "cross", "turnover", "contested", "interception", "clearance", "save", "foul"]
+# detected: pass; tackle, interception, turnover (= lost ball; side = the team that lost it); contested (touch noise,
+# hidden in the app); the rest a person sets
+EventKind = Literal["pass", "through ball", "cross", "turnover", "tackle", "interception", "contested", "clearance", "save", "foul"]
 PASS_KINDS = ("pass", "through ball", "cross")
 
 
@@ -523,7 +525,7 @@ def player_map(player_id: int, kind: str):
         if cache.exists():
             return FileResponse(cache)
         ev = s.scalars(select(Event).where(Event.match_id == p.match_id, Event.side == p.side, Event.from_role == p.role,
-                                           Event.kind.in_(PASS_KINDS + ("turnover",)), Event.x0.is_not(None), Event.x1.is_not(None)))
+                                           Event.kind.in_(PASS_KINDS + TURNOVER_KINDS), Event.x0.is_not(None), Event.x1.is_not(None)))
         passes = pd.DataFrame([dict(x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1, complete=e.kind in PASS_KINDS) for e in ev],
                               columns=["x0", "y0", "x1", "y1", "complete"])
         shots = pd.DataFrame([dict(x=x.x, y=x.y, outcome=x.outcome, xg=x.xg) for x in

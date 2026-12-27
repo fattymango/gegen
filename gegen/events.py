@@ -275,7 +275,9 @@ def possessions(kept):
 
 def events(segs):
     """On the cleaned touch sequence: pass = same team, different player, real distance;
-    turnover = the other team takes over; blips are reported as contested."""
+    turnover = the other team takes over: a tackle when won where the loser last had it, an interception when the
+    ball travelled (a pass cut out), else a lost ball ("turnover"); blips are reported as contested (not shown: on the
+    two-lens half 446 of them, mostly the ball path brushing an opponent)."""
     kept, blips = clean(segs) if CLEAN else (segs, [])
     ev = [dict(t=b["t0"], kind="contested", team=1 - b["team"], frm=-1, to=b["id"], to_team=b["team"],
                duration=0.0, length_h=0.0) for b in blips]
@@ -294,7 +296,7 @@ def events(segs):
     for r1, r2 in zip(runs, runs[1:]):
         if r1[0]["team"] != r2[0]["team"]:
             a, b = r1[-1], r2[0]
-            ev.append(dict(t=b["t0"], kind="turnover", team=a["team"], frm=a["id"], to=b["id"], to_team=b["team"],
+            ev.append(dict(t=b["t0"], kind=turnover_kind(dist_h(a, b) * PLAYER_M), team=a["team"], frm=a["id"], to=b["id"], to_team=b["team"],
                            duration=b["t0"] - a["t1"], length_h=dist_h(a, b),
                            t_end=b["t0"], u0=a["x1"], v0=a["y1"], u1=b["x0"], v1=b["y0"]))
     out = pd.DataFrame(ev, columns=["t", "kind", "team", "frm", "to", "to_team", "duration", "length_h",
@@ -303,6 +305,13 @@ def events(segs):
 
 
 CLEAN = True
+TACKLE_M = 3.0      # ball won within this distance of where the loser last had it: a tackle (two-lens half: 8 of 8 checked were duels)
+INTERCEPT_M = 8.0   # ball travelled at least this far before the other team got it: an interception
+TURNOVER_KINDS = ("turnover", "tackle", "interception")   # every way of losing the ball
+
+
+def turnover_kind(metres):
+    return "tackle" if metres < TACKLE_M else "interception" if metres >= INTERCEPT_M else "turnover"
 
 
 STILL_BALL_H = 0.3  # ball speed (player-heights/s, camera pan removed) below which play is stopped
@@ -450,7 +459,7 @@ SHAPE_MARGIN_M = 0.0   # only overrule a pass when one team is clearly more spre
 FILTER_SPARE_FINAL_THIRD = True
 FILTER_MAX_X = 35.0   # only overrule passes starting in the team's own third: blocks/clearances under attack strung
                       # into "passes"; further up, the shape signal throws away as many real passes as fake ones
-FILTER_KINDS = ("pass", "turnover")   # events whose team must be the one in possession (by shape)
+FILTER_KINDS = ("pass",) + TURNOVER_KINDS   # events whose team must be the one in possession (by shape)
 SHAPE_LAG_S = 0.0      # shape reacts to a change of possession a few seconds late: judge it this long after the pass
 
 

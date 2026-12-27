@@ -13,6 +13,8 @@ import pandas as pd
 from sqlalchemy import JSON, Float, ForeignKey, Integer, String, create_engine, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
+from .events import TURNOVER_KINDS
+
 ROOT = Path(__file__).resolve().parent.parent
 DB_URL = f"sqlite:///{ROOT / 'data' / 'gegen.db'}"   # swap for a postgresql:// URL when needed
 engine = create_engine(DB_URL)
@@ -133,6 +135,12 @@ def init():
             c.exec_driver_sql("ALTER TABLE shot ADD COLUMN review VARCHAR")
         if "original" not in cols:
             c.exec_driver_sql("ALTER TABLE shot ADD COLUMN original JSON")
+        if c.exec_driver_sql("PRAGMA user_version").scalar() < 1:   # turnovers split into tackles and interceptions
+            from .events import INTERCEPT_M, TACKLE_M
+            d = "((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0))"
+            c.exec_driver_sql(f"UPDATE event SET kind = 'tackle' WHERE kind = 'turnover' AND x1 IS NOT NULL AND {d} < {TACKLE_M ** 2}")
+            c.exec_driver_sql(f"UPDATE event SET kind = 'interception' WHERE kind = 'turnover' AND x1 IS NOT NULL AND {d} >= {INTERCEPT_M ** 2}")
+            c.exec_driver_sql("PRAGMA user_version = 1")
 
 
 def shot_totals(shots, side=None, role=None):
@@ -160,7 +168,7 @@ def player_stats(rows, ev, shots, side, role, dt):
     from .maps import running
     mine = (ev.team == side) & (ev.frm_role == role)
     passes = int(((ev.kind == "pass") & mine).sum())
-    lost = int(((ev.kind == "turnover") & mine).sum())
+    lost = int((ev.kind.isin(TURNOVER_KINDS) & mine).sum())
     received = int(((ev.kind == "pass") & (ev.team == side) & (ev.to_role == role)).sum())
     sh = shots[(shots.team == side) & (shots.role == role)] if "role" in shots else shots.iloc[:0]
     km, top = running(rows)

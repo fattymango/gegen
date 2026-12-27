@@ -29,10 +29,11 @@ export type MatchEvent = {
 }
 // event kinds as the API stores them -> what the app calls them (pass, turnover, contested are found; the rest set by a person)
 export const EVENT_KINDS: Record<string, string> = {
-  pass: 'Pass', 'through ball': 'Through ball', cross: 'Cross', turnover: 'Lost ball', contested: 'Tackle',
-  interception: 'Interception', clearance: 'Clearance', save: 'Save', foul: 'Foul',
-}
+  pass: 'Pass', 'through ball': 'Through ball', cross: 'Cross', tackle: 'Tackle', interception: 'Interception',
+  turnover: 'Lost ball', clearance: 'Clearance', save: 'Save', foul: 'Foul',
+}   // 'contested' (touch noise: hundreds a half) is left out, so it isn't shown
 export const PASS_KINDS = ['pass', 'through ball', 'cross']
+export const TURNOVER_KINDS = ['turnover', 'tackle', 'interception']
 export type Heat = { nx: number; ny: number; cells: number[][] }
 export type CalibFrame = { t: number; points: [number, number, number, number][] }   // pitch x, y (m), image u, v (px)
 export type Calibration = {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, clock, PASS_KINDS, SHARE, type Heat, type MatchEvent, type Player, type PlayerDetail, type Team } from './api'
+import { api, clock, PASS_KINDS, TURNOVER_KINDS, SHARE, type Heat, type MatchEvent, type Player, type PlayerDetail, type Team } from './api'
 import { flipXY, L, PitchBase, teamVar, Tooltip, tipAt, W, type Tip } from './Pitch'
 
 type Props = {
@@ -31,7 +31,7 @@ export default function PlayerModal({ player, team, flip, onClose, onSaved, onWa
   }, [player.id])
 
   const passes = useMemo(() => (events ?? []).filter(e => e.side === player.side && e.from_role === player.role
-    && (PASS_KINDS.includes(e.kind) || e.kind === 'turnover') && e.x0 != null && e.x1 != null), [events, player.side, player.role])
+    && (PASS_KINDS.includes(e.kind) || TURNOVER_KINDS.includes(e.kind)) && e.x0 != null && e.x1 != null), [events, player.side, player.role])
   const shots = (detail?.shots ?? []).filter(s => s.review !== 'rejected')
 
   const save = async (e: React.FormEvent) => {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
-import { api, clock, importMatch, SHARE, type Calibration, type Match, type MatchEvent, type MatchSummary, type Player } from './api'
+import { api, clock, EVENT_KINDS, importMatch, SHARE, type Calibration, type Match, type MatchEvent, type MatchSummary, type Player } from './api'
 import { L, LineupPitch, playerLabel, setPitch, teamVar } from './Pitch'
 import PlayerModal from './PlayerModal'
 import CalibrationDialog from './CalibrationDialog'
@@ -218,8 +218,8 @@ function MatchPage({ id, onTitle }: { id: number; onTitle: (t: string) => void }
   const [tab, setTab] = useState<Tab>('overview')
   const [view, setView] = useState(2)
   const video = useRef<HTMLVideoElement>(null)
-  const [events, setEvents] = useState<MatchEvent[]>([])
-  const reloadEvents = useCallback(() => api.events(id).then(setEvents).catch(() => setEvents([])), [id])
+  const [events, setEvents] = useState<MatchEvent[]>([])   // the kinds the app names (not touch noise)
+  const reloadEvents = useCallback(() => api.events(id).then(es => setEvents(es.filter(e => e.kind in EVENT_KINDS))).catch(() => setEvents([])), [id])
   useEffect(() => { reloadEvents() }, [reloadEvents])
   useEffect(() => {
     api.match(id).then(x => { setM(x); onTitle(x.title); setMedia(x.media.includes('review') ? 'review' : x.media.includes('annotated') ? 'annotated' : x.media[0] ?? '') })
