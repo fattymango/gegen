@@ -149,7 +149,7 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
   const [tagging, setTagging] = useState(false)
   const [promptId, setPromptId] = useState<number | null>(null)
   const [asking, setAsking] = useState(() => localStorage.getItem('askShots') !== 'off')
-  const [showEvents, setShowEvents] = useState(() => localStorage.getItem('showEvents') !== 'off')
+  const [hidden, setHidden] = useState<string[]>(() => JSON.parse(localStorage.getItem('hiddenEvents') ?? '[]'))   // kinds left off the progress line
   const later = useRef(new Set<number>())   // shots put off with 'Later' during this visit
   const timer = useRef<number | undefined>(undefined)
 
@@ -230,7 +230,12 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
   const pip = useFloat('pipBox', box, 16 / 9, (bw, bh, w, h) => ({ x: bw - w - 14, y: bh - h - 84 }), () => switchTo(source))
   const brd = useFloat('boardBox', box, (L + 4) / (W + 4), (_bw, bh, _w, h) => ({ x: 14, y: bh - h - 84 }))
   const setAsk = (on: boolean) => { setAsking(on); localStorage.setItem('askShots', on ? 'on' : 'off') }
-  const setEvents = (on: boolean) => { setShowEvents(on); localStorage.setItem('showEvents', on ? 'on' : 'off') }
+  const showKind = (k: string, on: boolean) => {
+    const h = on ? hidden.filter(x => x !== k) : [...hidden, k]
+    setHidden(h); localStorage.setItem('hiddenEvents', JSON.stringify(h))
+  }
+  const kinds = Object.keys(EVENT_KINDS).filter(k => events.some(e => e.kind === k))
+  const shownKinds = kinds.filter(k => !hidden.includes(k))
   const shotName = (o: string) => o === 'goal' ? 'Goal' : o === 'saved' ? 'Shot, saved' : 'Shot'
 
   return (
@@ -332,7 +337,7 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
              onPointerLeave={() => setHover(null)}
              onKeyDown={e => { if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); step(-5) } if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); step(5) } }}>
           <div className="track"><i className="played" style={{ width: pct(t) }} /></div>
-          {showEvents && events.map(e => {   // out of the tab order: hundreds of them; the Events tab lists them
+          {events.filter(e => !hidden.includes(e.kind)).map(e => {   // out of the tab order: hundreds of them; the Events tab lists them
             const name = `${EVENT_KINDS[e.kind] ?? e.kind} · ${m.teams[e.side]?.name ?? ''} · ${clock(e.t)}`
             return <button key={`e${e.id}`} tabIndex={-1} className={`marker event ev-${e.kind.replace(' ', '-')}`}
                            style={{ left: pct(e.t), background: `var(--team-${e.side})` }}
@@ -360,8 +365,20 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
           <button className="pc frame" onClick={() => frame(1)} aria-label="Next frame" title="Next frame (.)"><Ico d={I.next} /></button>
           <span className="pc-time num">{clock(t)} <span className="dim">/ {clock(dur)}</span></span>
           <span className="spacer" />
-          {events.length > 0 && <button className="pc ask" aria-pressed={showEvents} onClick={() => setEvents(!showEvents)}
-                  title="Mark passes, tackles and other events on the progress line">Events {showEvents ? 'on' : 'off'}</button>}
+          {kinds.length > 0 && <details className="ev-pick">
+            <summary className="pc ask" title="Choose which events are marked on the progress line">
+              Events {shownKinds.length === kinds.length ? 'all' : shownKinds.length ? shownKinds.length : 'off'}</summary>
+            <div role="group" aria-label="Events on the progress line">
+              {kinds.map(k => (
+                <label key={k}><input type="checkbox" checked={!hidden.includes(k)} onChange={e => showKind(k, e.target.checked)} />
+                  {EVENT_KINDS[k]} <span className="dim">{events.filter(e => e.kind === k).length}</span></label>
+              ))}
+              <span className="ev-all">
+                <button onClick={() => { setHidden([]); localStorage.setItem('hiddenEvents', '[]') }}>All</button>
+                <button onClick={() => { setHidden(kinds); localStorage.setItem('hiddenEvents', JSON.stringify(kinds)) }}>None</button>
+              </span>
+            </div>
+          </details>}
           {!SHARE && <button className="pc ask" aria-pressed={asking} onClick={() => setAsk(!asking)}
                   title="Ask me to confirm unreviewed shots and goals while I watch">
             Review {asking ? 'on' : 'off'}{asking && m.shots.some(s => s.review === null) ? ` · ${m.shots.filter(s => s.review === null).length}` : ''}

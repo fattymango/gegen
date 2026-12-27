@@ -307,6 +307,16 @@ kbd { font: 600 10px/1 system-ui, sans-serif; color: var(--muted); border: 1px s
 .sp-error { margin: 8px 0 0; color: #fca5a5; font-size: 12px; }
 .player .sp-stop { margin-top: 10px; background: none; border: 0; padding: 0; font-size: 11px; color: rgba(240, 239, 236, .55); text-decoration: underline; }
 .pc.ask { font-size: 12px; }
+.ev-pick { position: relative; }
+.ev-pick summary { list-style: none; cursor: pointer; }
+.ev-pick summary::-webkit-details-marker { display: none; }
+.ev-pick > div { position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 5; display: grid; gap: 2px; min-width: 170px; padding: 8px;
+  border-radius: 10px; background: rgba(15, 15, 18, .95); border: 1px solid rgba(255, 255, 255, .15); font-size: 13px; color: #fff; }
+.ev-pick label { display: flex; gap: 8px; align-items: center; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+.ev-pick label:hover { background: rgba(255, 255, 255, .08); }
+.ev-pick label .dim { margin-left: auto; color: rgba(255, 255, 255, .5); }
+.ev-all { display: flex; gap: 6px; padding: 4px 6px 0; }
+.ev-all button { flex: 1; font-size: 12px; padding: 4px; }
 
 /* drawing on the tactical board */
 .tactical { position: relative; }
@@ -533,7 +543,7 @@ main { max-width: 1312px; margin: 0 auto; padding: 24px 24px 64px; }
 .player { container-type: inline-size; }
 .pc-time { white-space: nowrap; }
 @container (max-width: 760px) { .vol, .speed .pc:not([aria-pressed="true"]) { display: none; } }
-@container (max-width: 440px) { .pc.frame, .pc.mute, .pc.ask { display: none; } .pc-time { margin-left: 4px; } }
+@container (max-width: 440px) { .pc.frame, .pc.mute, .pc.ask, .ev-pick { display: none; } .pc-time { margin-left: 4px; } }
 
 /* ---- uploads and processing ---- */
 .uploads { display: grid; gap: 12px; margin-bottom: 20px; }
