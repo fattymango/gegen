@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { api, clock, importMatch, SHARE, type Calibration, type Match, type MatchSummary, type Player } from './api'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { api, clock, importMatch, SHARE, type Calibration, type Match, type MatchEvent, type MatchSummary, type Player } from './api'
 import { L, LineupPitch, playerLabel, setPitch, teamVar } from './Pitch'
 import PlayerModal from './PlayerModal'
 import CalibrationDialog from './CalibrationDialog'
 import PitchCheckDialog from './PitchCheckDialog'
 import ShotsPanel from './ShotsPanel'
+import EventsPanel from './EventsPanel'
 import Momentum from './Momentum'
 import VideoPlayer from './VideoPlayer'
 import Compare from './Compare'
@@ -195,7 +196,7 @@ function StatRows({ m, keys }: { m: Match; keys?: string[] }) {
   })}</>
 }
 
-type Tab = 'overview' | 'stats' | 'lineups' | 'shots'
+type Tab = 'overview' | 'stats' | 'lineups' | 'shots' | 'events'
 
 function MatchPage({ id, onTitle }: { id: number; onTitle: (t: string) => void }) {
   const [m, setM] = useState<Match | null>(null)
@@ -217,6 +218,9 @@ function MatchPage({ id, onTitle }: { id: number; onTitle: (t: string) => void }
   const [tab, setTab] = useState<Tab>('overview')
   const [view, setView] = useState(2)
   const video = useRef<HTMLVideoElement>(null)
+  const [events, setEvents] = useState<MatchEvent[]>([])
+  const reloadEvents = useCallback(() => api.events(id).then(setEvents).catch(() => setEvents([])), [id])
+  useEffect(() => { reloadEvents() }, [reloadEvents])
   useEffect(() => {
     api.match(id).then(x => { setM(x); onTitle(x.title); setMedia(x.media.includes('review') ? 'review' : x.media.includes('annotated') ? 'annotated' : x.media[0] ?? '') })
       .catch(e => setError(String(e)))
@@ -242,7 +246,7 @@ function MatchPage({ id, onTitle }: { id: number; onTitle: (t: string) => void }
     setPicked(null)
   }
   const goals = [0, 1].map(side => shots.filter(s => s.side === side && s.outcome === 'goal'))
-  const TABS: [Tab, string, number?][] = [['overview', 'Overview'], ['stats', 'Stats'], ['lineups', 'Lineups', m.players.length], ...(SHARE ? [] : [['shots', 'Shot review', toReview || undefined] as [Tab, string, number?]])]
+  const TABS: [Tab, string, number?][] = [['overview', 'Overview'], ['stats', 'Stats'], ['lineups', 'Lineups', m.players.length], ...(SHARE ? [] : [['shots', 'Shot review', toReview || undefined] as [Tab, string, number?], ['events', 'Events'] as [Tab, string]])]
 
   return (
     <div className="match" style={teamColours(m)}>
@@ -303,13 +307,13 @@ function MatchPage({ id, onTitle }: { id: number; onTitle: (t: string) => void }
         </p>
       )}
 
-      <div className={`match-grid ${tab === 'shots' ? 'review' : ''}`}>
+      <div className={`match-grid ${tab === 'shots' || tab === 'events' ? 'review' : ''}`}>
         <div className="col-main">
           {m.media.length > 0 && (
             <section className="card" aria-label="Video">
               <div className="card-head"><h2>Match video</h2><span className="sub keys">Space play · ←/→ 5 s · ,/. frame{SHARE ? '' : ' · S shot · G goal'} · F full screen</span></div>
               <div className="video-wrap">
-                <VideoPlayer match={m} media={media} setMedia={setMedia} video={video} onChanged={reload} onPick={setPicked} />
+                <VideoPlayer match={m} media={media} setMedia={setMedia} video={video} onChanged={reload} onPick={setPicked} events={events} />
               </div>
             </section>
           )}
@@ -381,6 +385,8 @@ function MatchPage({ id, onTitle }: { id: number; onTitle: (t: string) => void }
         <div className="col-side">
           {tab === 'shots' ? (
             <section className="card"><ShotsPanel match={m} onChanged={reload} onWatch={watch} videoTime={() => video.current?.currentTime ?? null} /></section>
+          ) : tab === 'events' ? (
+            <section className="card"><EventsPanel match={m} events={events} onChanged={reloadEvents} onWatch={watch} videoTime={() => video.current?.currentTime ?? null} /></section>
           ) : <>
             {tab !== 'stats' && (
               <section className="card">

@@ -108,7 +108,7 @@ def report(match_id: int, kind: Literal["pdf", "xlsx"]):
     from . import export
     m = match(match_id)
     if kind == "pdf":
-        evs = [e for e in events(match_id) if e["kind"] in ("pass", "turnover") and e["x0"] is not None and e["x1"] is not None]
+        evs = [e for e in events(match_id) if e["kind"] in PASS_KINDS + ("turnover",) and e["x0"] is not None and e["x1"] is not None]
         maps = {p["id"]: dict(heat=player_heat(p["id"], 42, 28)["cells"],   # the dashboard's 2.5 m zones
                               passes=[e for e in evs if e["side"] == p["side"] and e["from_role"] == p["role"]])
                 for p in m["players"]} if "tactical" in m["media"] else {}
@@ -254,8 +254,78 @@ def events(match_id: int, kind: str | None = None):
         q = select(Event).where(Event.match_id == match_id).order_by(Event.t)
         if kind:
             q = q.where(Event.kind == kind)
-        return [dict(t=e.t, kind=e.kind, side=e.side, from_role=e.from_role, to_role=e.to_role,
-                     x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1) for e in s.scalars(q)]
+        return [_event(e) for e in s.scalars(q)]
+
+
+def _event(e):
+    return dict(id=e.id, t=e.t, kind=e.kind, side=e.side, from_role=e.from_role, to_role=e.to_role,
+                x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1)
+
+
+# detected: pass, turnover (the side lost the ball), contested (a tackle or 50/50 by the side); the rest a person sets
+EventKind = Literal["pass", "through ball", "cross", "turnover", "contested", "interception", "clearance", "save", "foul"]
+PASS_KINDS = ("pass", "through ball", "cross")
+
+
+class EventEdit(BaseModel):
+    t: float | None = Field(None, ge=0)
+    kind: EventKind | None = None
+    side: Literal[0, 1] | None = None
+
+
+def _forget_pass_map(m, e):
+    if m.run_dir:
+        (Path(m.run_dir) / "platform" / f"{e.side}_{e.from_role}_passes.png").unlink(missing_ok=True)
+
+
+@app.patch("/api/events/{event_id}")
+def edit_event(event_id: int, body: EventEdit):
+    """A person's correction of an event's time, kind or team (events have no review: they show as found)."""
+    with Session(engine) as s:
+        e = s.get(Event, event_id)
+        if not e:
+            raise HTTPException(404, "event not found")
+        m = s.get(Match, e.match_id)
+        if body.t is not None and body.t > m.duration_min * 60 + 60:
+            raise HTTPException(422, "time is past the end of the video")
+        _forget_pass_map(m, e)
+        for k in ("t", "kind", "side"):
+            if getattr(body, k) is not None:
+                setattr(e, k, getattr(body, k))
+        if body.side is not None:
+            e.from_role = e.to_role = -1   # the players were of the other team
+        s.commit()
+        return _event(e)
+
+
+class NewEvent(BaseModel):
+    t: float = Field(ge=0)
+    kind: EventKind
+    side: Literal[0, 1]
+
+
+@app.post("/api/matches/{match_id}/events")
+def add_event(match_id: int, body: NewEvent):
+    with Session(engine) as s:
+        m = _match(s, match_id)
+        if body.t > m.duration_min * 60 + 60:
+            raise HTTPException(422, "time is past the end of the video")
+        e = Event(match_id=m.id, t=body.t, kind=body.kind, side=body.side, from_role=-1, to_role=-1)
+        s.add(e)
+        s.commit()
+        return _event(e)
+
+
+@app.delete("/api/events/{event_id}")
+def delete_event(event_id: int):
+    with Session(engine) as s:
+        e = s.get(Event, event_id)
+        if not e:
+            raise HTTPException(404, "event not found")
+        _forget_pass_map(s.get(Match, e.match_id), e)
+        s.delete(e)
+        s.commit()
+        return {"deleted": event_id}
 
 
 @app.get("/api/matches/{match_id}/video/{which}")
@@ -453,8 +523,8 @@ def player_map(player_id: int, kind: str):
         if cache.exists():
             return FileResponse(cache)
         ev = s.scalars(select(Event).where(Event.match_id == p.match_id, Event.side == p.side, Event.from_role == p.role,
-                                           Event.kind.in_(("pass", "turnover")), Event.x0.is_not(None), Event.x1.is_not(None)))
-        passes = pd.DataFrame([dict(x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1, complete=e.kind == "pass") for e in ev],
+                                           Event.kind.in_(PASS_KINDS + ("turnover",)), Event.x0.is_not(None), Event.x1.is_not(None)))
+        passes = pd.DataFrame([dict(x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1, complete=e.kind in PASS_KINDS) for e in ev],
                               columns=["x0", "y0", "x1", "y1", "complete"])
         shots = pd.DataFrame([dict(x=x.x, y=x.y, outcome=x.outcome, xg=x.xg) for x in
                               s.scalars(select(Shot).where(Shot.match_id == p.match_id, Shot.side == p.side, Shot.role == p.role, Shot.x.is_not(None),

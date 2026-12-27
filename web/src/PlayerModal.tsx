@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, clock, SHARE, type Heat, type MatchEvent, type Player, type PlayerDetail, type Team } from './api'
+import { api, clock, PASS_KINDS, SHARE, type Heat, type MatchEvent, type Player, type PlayerDetail, type Team } from './api'
 import { flipXY, L, PitchBase, teamVar, Tooltip, tipAt, W, type Tip } from './Pitch'
 
 type Props = {
@@ -31,7 +31,7 @@ export default function PlayerModal({ player, team, flip, onClose, onSaved, onWa
   }, [player.id])
 
   const passes = useMemo(() => (events ?? []).filter(e => e.side === player.side && e.from_role === player.role
-    && (e.kind === 'pass' || e.kind === 'turnover') && e.x0 != null && e.x1 != null), [events, player.side, player.role])
+    && (PASS_KINDS.includes(e.kind) || e.kind === 'turnover') && e.x0 != null && e.x1 != null), [events, player.side, player.role])
   const shots = (detail?.shots ?? []).filter(s => s.review !== 'rejected')
 
   const save = async (e: React.FormEvent) => {
@@ -67,7 +67,7 @@ export default function PlayerModal({ player, team, flip, onClose, onSaved, onWa
     })).filter(c => c !== null)
   }, [heat, flip])
 
-  const done = passes.filter(p => p.kind === 'pass').length
+  const done = passes.filter(p => PASS_KINDS.includes(p.kind)).length
   return (
     <dialog ref={dialog} className="modal" onClose={onClose} aria-labelledby="player-title"
             onClick={e => e.target === dialog.current && dialog.current?.close()}>
@@ -127,7 +127,7 @@ export default function PlayerModal({ player, team, flip, onClose, onSaved, onWa
               ))}</g>}
               {map === 'passes' && passes.map((p, i) => {
                 const [x0, y0] = flipXY(flip, p.x0!, p.y0!), [x1, y1] = flipXY(flip, p.x1!, p.y1!)
-                const ok = p.kind === 'pass'
+                const ok = PASS_KINDS.includes(p.kind)
                 return (
                   <g key={i} onMouseEnter={e => setTip(tipAt(e, wrap, ok ? 'Completed pass' : 'Pass not completed',
                     [['Time', clock(p.t)], ['Length', `${Math.round(Math.hypot(x1 - x0, y1 - y0))} m`]]))}>

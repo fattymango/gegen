@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api, clock, type Match, type MatchEvent } from './api'
+import { api, clock, PASS_KINDS, type Match, type MatchEvent } from './api'
 import { teamVar } from './Pitch'
 
 const BIN_S = 30
@@ -20,7 +20,7 @@ export default function Momentum({ match: m, onWatch }: { match: Match; onWatch:
 
   const end = m.duration_min * 60, n = Math.max(2, Math.ceil(end / BIN_S))
   const bins = Array.from({ length: n }, () => [0, 0])
-  for (const e of events) if (e.kind === 'pass' && e.side >= 0 && e.side <= 1) bins[Math.min(n - 1, Math.floor(e.t / BIN_S))][e.side]++
+  for (const e of events) if (PASS_KINDS.includes(e.kind) && e.side >= 0 && e.side <= 1) bins[Math.min(n - 1, Math.floor(e.t / BIN_S))][e.side]++
   const diff = bins.map(([a, b]) => a - b), top = Math.max(1, ...diff.map(Math.abs))
   const H = 200, mid = H / 2, x = (t: number) => (t / end) * W
   const pts = diff.map((d, i) => [((i + 0.5) / n) * W, mid - (d / top) * (mid - 12)])

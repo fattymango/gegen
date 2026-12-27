@@ -24,9 +24,15 @@ export type Match = {
 }
 export type PlayerDetail = Player & { match_id: number; shots: Shot[] }
 export type MatchEvent = {
-  t: number; kind: string; side: number; from_role: number; to_role: number
+  id: number; t: number; kind: string; side: number; from_role: number; to_role: number
   x0: number | null; y0: number | null; x1: number | null; y1: number | null
 }
+// event kinds as the API stores them -> what the app calls them (pass, turnover, contested are found; the rest set by a person)
+export const EVENT_KINDS: Record<string, string> = {
+  pass: 'Pass', 'through ball': 'Through ball', cross: 'Cross', turnover: 'Lost ball', contested: 'Tackle',
+  interception: 'Interception', clearance: 'Clearance', save: 'Save', foul: 'Foul',
+}
+export const PASS_KINDS = ['pass', 'through ball', 'cross']
 export type Heat = { nx: number; ny: number; cells: number[][] }
 export type CalibFrame = { t: number; points: [number, number, number, number][] }   // pitch x, y (m), image u, v (px)
 export type Calibration = {
@@ -167,6 +173,9 @@ export const api = {
   player: (id: number) => get<PlayerDetail>(`/api/players/${id}`),
   heat: (id: number, nx = 21, ny = 14) => get<Heat>(`/api/players/${id}/heat?nx=${nx}&ny=${ny}`),
   events: (matchId: number) => get<MatchEvent[]>(`/api/matches/${matchId}/events`),
+  addEvent: (matchId: number, e: { t: number; kind: string; side: number }) => send<MatchEvent>(`/api/matches/${matchId}/events`, 'POST', e),
+  editEvent: (id: number, fields: { t?: number; kind?: string; side?: number }) => send<MatchEvent>(`/api/events/${id}`, 'PATCH', fields),
+  deleteEvent: (id: number) => send<{ deleted: number }>(`/api/events/${id}`, 'DELETE'),
   savePlayer: async (id: number, name: string, number: number | null) => {
     const r = await fetch(`/api/players/${id}`, {
       method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, number }),

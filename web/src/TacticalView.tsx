@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
-import { api, clock, src, type Match, type MatchEvent, type Player } from './api'
+import { api, clock, PASS_KINDS, src, type Match, type MatchEvent, type Player } from './api'
 import { DrawLayer, DrawToolbar, type Drawing } from './Draw'
 import { L, PitchBase, teamVar, W } from './Pitch'
 
@@ -162,7 +162,7 @@ export default function TacticalView({ match: m, video, options, onPick, drawing
     let owner: number | null = null
     for (let k = ev; k >= 0 && t - events[k].t <= POSSESSION_S; k--) {
       const e = events[k]
-      if (e.kind === 'pass') { owner = e.side; break }
+      if (PASS_KINDS.includes(e.kind)) { owner = e.side; break }
       if (e.kind === 'turnover') { owner = 1 - e.side; break }
     }
     const kx = (team: number) => {   // which goal a team defends: its keeper, else its average x
@@ -178,7 +178,7 @@ export default function TacticalView({ match: m, video, options, onPick, drawing
     const recent = m.shots.filter(x => x.review !== 'rejected' && x.t <= t && t - x.t <= EVENT_SHOW_S)
     const goal = recent.find(x => x.outcome === 'goal')
     const lastPass = ev >= 0 ? events.slice(Math.max(0, ev - 6), ev + 1).reverse()
-      .find(e => e.kind === 'pass' && t - e.t <= PASS_SHOW_S && e.x0 != null && e.x1 != null) : undefined
+      .find(e => PASS_KINDS.includes(e.kind) && t - e.t <= PASS_SHOW_S && e.x0 != null && e.x1 != null) : undefined
     const zoneX = bxy ? (attacksRight ? bxy[0] : 0) : 0, zoneW = bxy ? (attacksRight ? L - bxy[0] : bxy[0]) : 0
     return (
       <div className="tactical tracker">

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
-import { api, clock, SHARE, type Match } from './api'
+import { api, clock, EVENT_KINDS, SHARE, type Match, type MatchEvent } from './api'
 import type { Player } from './api'
 import TacticalView, { DEFAULT_OPTIONS, type TacticalOptions } from './TacticalView'
 import { L, W } from './Pitch'
@@ -10,6 +10,7 @@ import VideoTagger from './VideoTagger'
 type Props = {
   match: Match; media: string; setMedia: (k: string) => void
   video: RefObject<HTMLVideoElement | null>; onChanged: () => void; onPick: (p: Player) => void
+  events: MatchEvent[]   // passes, tackles, ...: marked on the progress line like shots
 }
 const SPEEDS = [0.5, 1, 1.5, 2]
 const FRAME_S = 1 / 25
@@ -74,7 +75,7 @@ function useFloat(key: string, player: RefObject<HTMLDivElement | null>, aspect:
 
 const isTyping = (el: EventTarget | null) => el instanceof HTMLElement && !!el.closest('input, select, textarea, dialog[open]')
 
-export default function VideoPlayer({ match: m, media, setMedia, video, onChanged, onPick }: Props) {
+export default function VideoPlayer({ match: m, media, setMedia, video, onChanged, onPick, events }: Props) {
   // tactical mode draws the pitch from tracking data; the last real video keeps playing as a small picture-in-picture
   const tactical = media === 'tactical'
   const lastSource = useRef(m.media.includes('annotated') ? 'annotated' : m.media[0])
@@ -148,6 +149,7 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
   const [tagging, setTagging] = useState(false)
   const [promptId, setPromptId] = useState<number | null>(null)
   const [asking, setAsking] = useState(() => localStorage.getItem('askShots') !== 'off')
+  const [showEvents, setShowEvents] = useState(() => localStorage.getItem('showEvents') !== 'off')
   const later = useRef(new Set<number>())   // shots put off with 'Later' during this visit
   const timer = useRef<number | undefined>(undefined)
 
@@ -228,6 +230,8 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
   const pip = useFloat('pipBox', box, 16 / 9, (bw, bh, w, h) => ({ x: bw - w - 14, y: bh - h - 84 }), () => switchTo(source))
   const brd = useFloat('boardBox', box, (L + 4) / (W + 4), (_bw, bh, _w, h) => ({ x: 14, y: bh - h - 84 }))
   const setAsk = (on: boolean) => { setAsking(on); localStorage.setItem('askShots', on ? 'on' : 'off') }
+  const setEvents = (on: boolean) => { setShowEvents(on); localStorage.setItem('showEvents', on ? 'on' : 'off') }
+  const shotName = (o: string) => o === 'goal' ? 'Goal' : o === 'saved' ? 'Shot, saved' : 'Shot'
 
   return (
     <div ref={box} className={`player ${tactical ? 'tactical-mode' : ''} ${full || fillWindow ? 'is-full' : ''} ${fillWindow ? 'fill-window' : ''} ${showControls ? '' : 'idle'}`} onMouseMove={wake}
@@ -328,11 +332,17 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
              onPointerLeave={() => setHover(null)}
              onKeyDown={e => { if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); step(-5) } if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); step(5) } }}>
           <div className="track"><i className="played" style={{ width: pct(t) }} /></div>
+          {showEvents && events.map(e => {   // out of the tab order: hundreds of them; the Events tab lists them
+            const name = `${EVENT_KINDS[e.kind] ?? e.kind} · ${m.teams[e.side]?.name ?? ''} · ${clock(e.t)}`
+            return <button key={`e${e.id}`} tabIndex={-1} className={`marker event ev-${e.kind.replace(' ', '-')}`}
+                           style={{ left: pct(e.t), background: `var(--team-${e.side})` }}
+                           onPointerDown={ev => ev.stopPropagation()} onClick={() => seek(e.t - 2)} aria-label={name} title={name} />
+          })}
           {shots.map(s => (
             <button key={s.id} className={`marker ${s.outcome === 'goal' ? 'goal' : ''}`} style={{ left: pct(s.t), background: `var(--team-${s.side})` }}
                     onPointerDown={e => e.stopPropagation()} onClick={() => seek(s.t - 5)}
-                    aria-label={`${s.outcome === 'goal' ? 'Goal' : 'Shot'} ${m.teams[s.side].name} at ${clock(s.t)}`}
-                    title={`${s.outcome === 'goal' ? 'Goal' : 'Shot'} · ${m.teams[s.side].name} · ${clock(s.t)}`} />
+                    aria-label={`${shotName(s.outcome)} ${m.teams[s.side].name} at ${clock(s.t)}`}
+                    title={`${shotName(s.outcome)} · ${m.teams[s.side].name} · ${clock(s.t)}`} />
           ))}
           {tactical && drawing.show && drawing.scenes.filter(s => s.visible).map(s => (
             <button key={`d${s.id}`} className="marker drawing" style={{ left: pct(s.t) }} onPointerDown={e => e.stopPropagation()}
@@ -350,6 +360,8 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
           <button className="pc frame" onClick={() => frame(1)} aria-label="Next frame" title="Next frame (.)"><Ico d={I.next} /></button>
           <span className="pc-time num">{clock(t)} <span className="dim">/ {clock(dur)}</span></span>
           <span className="spacer" />
+          {events.length > 0 && <button className="pc ask" aria-pressed={showEvents} onClick={() => setEvents(!showEvents)}
+                  title="Mark passes, tackles and other events on the progress line">Events {showEvents ? 'on' : 'off'}</button>}
           {!SHARE && <button className="pc ask" aria-pressed={asking} onClick={() => setAsk(!asking)}
                   title="Ask me to confirm unreviewed shots and goals while I watch">
             Review {asking ? 'on' : 'off'}{asking && m.shots.some(s => s.review === null) ? ` · ${m.shots.filter(s => s.review === null).length}` : ''}
