@@ -29,9 +29,9 @@ with tempfile.TemporaryDirectory() as d:
     paths = [f["path"] for k in ("left", "right") for f in rig["lenses"][k]]
     assert all(Path(x).parent.name == rig["id"] and ".." not in x and " " not in x for x in paths), paths
     assert paths[0].endswith("left_00_DJI_0004.MP4") and paths[1].endswith("left_01_DJI_0005.MP4")
-    assert [st["key"] for st in rig["stages"]][:4] == ["check", "sync", "pitch", "detect"] and PR.overall(rig) == 0
-    rig["stages"][3]["state"] = "done"
-    assert 0.6 < PR.overall(rig) < 0.8   # the GPU pass is most of a two-lens job
+    assert [st["key"] for st in rig["stages"]][:5] == ["check", "sync", "pitch", "detect", "zoom"] and PR.overall(rig) == 0
+    rig["stages"][3]["state"] = rig["stages"][4]["state"] = "done"
+    assert 0.6 < PR.overall(rig) < 0.8   # the GPU passes (all frames, then the goal areas enlarged) are most of a two-lens job
     for bad in ({"left": ["a.mp4"], "right": []}, {"left": ["a.mp4"], "right": ["b.txt"]}, {"left": ["a.mp4"]}):
         try:
             PR.new_rig_job(bad)

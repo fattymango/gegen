@@ -17,6 +17,7 @@ from . import report as R
 
 SHAPE_MIN_COVER = 0.3   # share of the match the team-shape possession must cover, else use touches
 CAND_SPOT_CONF = 0.2    # raw ball candidates this sure count for "ball resting on the centre spot" (goals.ball_on_spot)
+ZOOM_CONF = 0.3        # gegen.goalzoom ball candidates this sure join the ball path used for shots
 SHAPE_MAX_GAP = 15.0    # points: team shape and touches this far apart on the split = shape has broken down (a 5-min
                         # two-lens clip: shape 90/10, touches and passes ~45/55; Vole 1st half: shape 37, touches 58,
                         # Veo 54, passes 278 v 135), so go by touches. Sunday / Rangers: 5.3 / 1.7 apart
@@ -66,8 +67,9 @@ def build_tracks(dets, players, cam_df=None, C=None):
     return df, centers
 
 
-def analyse(df, cam_df, C, colors, out, light="Team B", dark="Team A", video=None, no_shots=True, cands=None):
-    """The cheap stage: touches, goals, events, possession, shots, stats. Writes events.csv, shots.csv, stats.json."""
+def analyse(df, cam_df, C, colors, out, light="Team B", dark="Team A", video=None, no_shots=True, cands=None, shot_df=None):
+    """The cheap stage: touches, goals, events, possession, shots, stats. Writes events.csv, shots.csv, stats.json.
+    shot_df: the same table with a ball path that also saw the zoomed goal areas (gegen.goalzoom), for shots only."""
     from . import pitch as P, roles as RO
     from . import goals as G
     segs = E.touches(df)
@@ -83,7 +85,10 @@ def analyse(df, cam_df, C, colors, out, light="Team B", dark="Team A", video=Non
         poss = touch_poss
     ev.to_csv(out / "events.csv", index=False)
     if cam_df is not None:   # pitch coordinates: shots from geometry, no goal detector needed
-        shot_list = G.shots_metres(df, segs, goal_list, cam_df, C)
+        if shot_df is None:
+            shot_list = G.shots_metres(df, segs, goal_list, cam_df, C)
+        else:
+            shot_list = G.shots_metres(shot_df, E.live(E.touches(shot_df), goal_list, shot_df), goal_list, cam_df, C)
         ev = E.keep_in_possession(P.event_metres(ev, cam_df, C), df)
         ev["frm_role"] = RO.role_at(df, ev.frm.values, ev.t.values)
         ev["to_role"] = RO.role_at(df, ev.to.values, ev.t_end.fillna(ev.t).values)
@@ -241,6 +246,14 @@ def main():
         dets = pd.concat([dets[~is_c], ball_sized(dets[is_c], size, on), pd.read_parquet(a.out / "ball_motion.parquet")], ignore_index=True)
     df, centers = build_tracks(dets, players, cam_df, C)
     df.to_parquet(a.out / "tracks.parquet")
+    shot_df = None
+    zoom = a.out / "ball_zoom.parquet"
+    if cam_df is not None and zoom.exists() and (a.out / "ball_motion.parquet").exists():   # gegen.goalzoom: the goal areas enlarged. Their balls find shots only: in the
+        # ball path for everything, they moved touches near the goals enough to swing possession (Vole half: 61% -> 38-62%)
+        z = pd.read_parquet(zoom)
+        z = z[z.conf >= ZOOM_CONF]
+        dz, _ = build_tracks(pd.concat([dets, ball_sized(z, size, on)], ignore_index=True), players, cam_df, C)
+        shot_df = pd.concat([df[df.kind != "ball"], dz[dz.kind == "ball"]]).sort_values(["frame", "kind"]).reset_index(drop=True)
     colors = [R.lab_to_hex(c) for c in centers]
     cands = None
     if cam_df is not None:   # the detector's own ball guesses, in metres: kickoffs see a ball resting on the spot by them
@@ -251,7 +264,7 @@ def main():
         xy = P.to_metres(c.t.values, ((c.x0 + c.x1) / 2).values, ((c.y0 + c.y1) / 2).values, cam_df, C)
         cands = pd.DataFrame(dict(t=c.t.values, px=xy[:, 0], py=xy[:, 1]))
     stats, segs, ev, poss, shots_df, end_t, names = analyse(df, cam_df, C, colors, a.out, a.light_team, a.dark_team, a.video,
-                                                            a.no_shots, cands)
+                                                            a.no_shots, cands, shot_df)
 
     summary = None
     if a.summary:

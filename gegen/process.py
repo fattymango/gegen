@@ -40,7 +40,8 @@ RIG_STAGES = [
     ("check", "Checking the videos", "Reading both lenses' files: length, resolution and frame rate.", 0.01),
     ("sync", "Lining up the two lenses", "Matching the two cameras by their sound, to the frame.", 0.01),
     ("pitch", "Mapping the pitch", "Fitting the pitch lines on both lenses. The cameras never move, so this is done once.", 0.03),
-    ("detect", "Finding players and the ball", "Joining both lenses into one view and finding players and the ball in it. This is the longest step.", 0.72),
+    ("detect", "Finding players and the ball", "Joining both lenses into one view and finding players and the ball in it. This is the longest step.", 0.58),
+    ("zoom", "Looking closer at the goals", "Going over both goal areas again, enlarged, so the ball (and shots) near the far goal are not missed.", 0.14),
     ("stats", "Working out the match", "Following each player, teams, possession, passes, shots and goals.", 0.07),
     ("people", "Placing players on the tactical board", "Recognising the same player across the match and placing them on the board.", 0.08),
     ("review", "Drawing the review video", "Drawing what Gegen saw onto the video so you can check it.", 0.07),
@@ -51,7 +52,8 @@ RIG_STAGES = [
 PANO_STAGES = [
     ("check", "Checking the video", "Reading the file: length, resolution and frame rate.", 0.01),
     ("pitch", "Mapping the pitch", "Waiting for you to mark a few pitch spots. The camera never moves, so this is done once.", 0.01),
-    ("detect", "Finding players and the ball", "Looking at every other frame for players and the ball. This is the longest step.", 0.70),
+    ("detect", "Finding players and the ball", "Looking at every other frame for players and the ball. This is the longest step.", 0.56),
+    ("zoom", "Looking closer at the goals", "Going over both goal areas again, enlarged, so the ball (and shots) near the far goal are not missed.", 0.14),
     ("stats", "Working out the match", "Following each player, teams, possession, passes, shots and goals.", 0.12),
     ("people", "Placing players on the tactical board", "Recognising the same player across the match and placing them on the board.", 0.08),
     ("review", "Drawing the review video", "Drawing what Gegen saw onto the video so you can check it.", 0.07),
@@ -505,6 +507,11 @@ class Runner:
                 args += ["--weights", weights]
             self.stage("detect", "running")
             self.sub(args, lambda buf, _: self.stage("detect", "running", tqdm_fraction(buf)))
+        if (self.run_dir / "detections.parquet").exists():   # the one pass ran (gegen.run's own detection: no zoom)
+            self.stage("detect", "done")
+            self.goal_zoom()
+        else:
+            self.stage("zoom", "skipped")
         state = {"since": None}
 
         def tick(buf, _):
@@ -547,6 +554,22 @@ class Runner:
             raise RuntimeError(f"gegen.review stopped with exit code {rv.returncode}")
         self.stage("review", "done")
 
+    def goal_zoom(self):
+        """gegen.goalzoom: the goal areas again, enlarged (the ball there is 3-4 px in the main pass)."""
+        if (self.run_dir / "ball_zoom.parquet").exists():   # retried
+            self.stage("zoom", "done")
+            return
+        if not gpu_ok():
+            self.stage("zoom", "skipped")
+            return
+        args = ["-m", "gegen.goalzoom", self.job["video"], self.job["run"]]
+        weights = self.root / "models" / "football" / "gegen-detector.pth"
+        if weights.exists():
+            args += ["--weights", weights]
+        self.stage("zoom", "running")
+        self.sub(args, lambda buf, _: self.stage("zoom", "running", tqdm_fraction(buf)))
+        self.stage("zoom", "done")
+
     def rig_stats(self):
         self.timed("stats", ["-m", "gegen.run", self.job["video"], "--out", self.job["run"], "--no-video", "--fast", "--tiles", "3"])
         if not (self.run_dir / "stats.json").exists():
@@ -571,7 +594,7 @@ class Runner:
         self.job.update(state="running", worker_pid=os.getpid(), started=time.time(), error=None)
         save(self.job)
         try:
-            steps = {"rig": (self.rig_check, self.rig_sync, self.rig_pitch, self.rig_pass, self.rig_stats, self.board_and_review, self.import_),
+            steps = {"rig": (self.rig_check, self.rig_sync, self.rig_pitch, self.rig_pass, self.goal_zoom, self.rig_stats, self.board_and_review, self.import_),
                      "pano": (self.check, self.pano_pitch, self.pano_run, self.board_and_review, self.import_)
                      }.get(self.job.get("kind"), (self.check, self.gegen_run, self.board_and_review, self.import_))
             for step in steps:
