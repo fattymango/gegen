@@ -1,3 +1,4 @@
+import { straightView, type PanoAngles } from './straight'
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { api, clock, EVENT_KINDS, SHARE, type Match, type MatchEvent } from './api'
 import type { Player } from './api'
@@ -99,29 +100,36 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
   const [followOn, setFollowOn] = useState(() => localStorage.getItem('follow') === 'on')
   const follow = followOn && canFollow
   const setFollow = (on: boolean) => { setFollowOn(on); localStorage.setItem('follow', on ? 'on' : 'off') }
-  const focusTrack = useRef<{ step: number; points: [number, number, number][] } | null>(null)
+  const focusTrack = useRef<{ step: number; points: [number, number, number][]; pano?: PanoAngles | null } | null>(null)
+  const straight = useRef<HTMLCanvasElement>(null)
+  const [straightOn, setStraightOn] = useState(false)   // drawn straight (WebGL) rather than as a crop of the curved panorama
   useEffect(() => {
     if (!follow || focusTrack.current) return
-    api.focus(m.id).then(f => { focusTrack.current = f }).catch(() => setFollowOn(false))
+    api.focus(m.id).then(f => { focusTrack.current = f; setStraightOn(!!f.pano) }).catch(() => setFollowOn(false))
   }, [follow, m.id])
   useEffect(() => {   // move the zoomed video every frame (straight on the element: no React render per frame)
     const v = video.current
     if (!follow || !v) return
-    let raf = 0
+    let raf = 0, view: ReturnType<typeof straightView> | undefined
     const tick = () => {
       raf = requestAnimationFrame(tick)
       const f = focusTrack.current, b = box.current
       if (!f || !b || !v.videoWidth) return
+      if (view === undefined && f.pano && straight.current) {
+        try { view = straightView(straight.current, v, f.pano) } catch { view = null }
+        if (!view) setStraightOn(false)
+      }
       const i = Math.min(Math.max(v.currentTime / f.step, 0), f.points.length - 1), a = Math.floor(i), c = Math.min(a + 1, f.points.length - 1)
       const fx = f.points[a][1] + (f.points[c][1] - f.points[a][1]) * (i - a), fy = f.points[a][2] + (f.points[c][2] - f.points[a][2]) * (i - a)
       const bw = b.clientWidth, bh = bw * 9 / 16, hh = bh * followZoom(fy), ww = hh * v.videoWidth / v.videoHeight
       const left = ww <= bw ? (bw - ww) / 2 : Math.min(0, Math.max(bw - ww, bw / 2 - fx * ww))
       const top = Math.min(0, Math.max(bh - hh, bh * FOLLOW_AT - fy * hh))
       Object.assign(v.style, { width: `${ww}px`, height: `${hh}px`, left: `${left}px`, top: `${top}px` })
+      view?.((bw / 2 - left) / ww, (bh / 2 - top) / hh, f.pano!.down * bh / hh)
     }
     tick()
     return () => { cancelAnimationFrame(raf); Object.assign(v.style, { width: '', height: '', left: '', top: '' }) }
-  }, [follow, video, source])
+  }, [follow, video, source, straightOn])
   // switching Original / Annotated remounts the <video>: carry the moment and play state across
   const carry = useRef<{ t: number; play: boolean } | null>(null)
   const switchTo = (k: string) => {
@@ -247,7 +255,7 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
       {tactical && <TacticalView match={m} video={video} options={opts} onPick={onPick} drawing={drawing} draw={draw} />}
       {follow && <div className="follow-space" aria-hidden />}
       <video ref={video} key={source} src={api.video(m.id, source)} preload="metadata" playsInline
-             className={tactical ? (pipOn ? 'pip' : 'pip hidden') : follow ? 'follow' : undefined}
+             className={tactical ? (pipOn ? 'pip' : 'pip hidden') : follow ? (straightOn ? 'follow under' : 'follow') : undefined}
              style={tactical ? { left: pip.x, top: pip.y, width: pip.w, height: pip.h, right: 'auto', bottom: 'auto' } : undefined}
              onClick={tactical ? undefined : toggle} onDoubleClick={tactical ? undefined : fullscreen}
              onPointerDown={tactical ? pip.start('move') : undefined} onPointerMove={tactical ? pip.move : undefined}
@@ -260,6 +268,7 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
                setDur(el.duration || dur); el.playbackRate = speed
                if (carry.current) { el.currentTime = carry.current.t; if (carry.current.play) el.play(); carry.current = null }
              }} />
+      {follow && straightOn && <canvas ref={straight} className="follow-straight" aria-hidden />}
 
       {tactical && pipOn && (
         <span className="pip-resize" style={{ left: pip.x + pip.w - 18, top: pip.y + pip.h - 18 }} title="Drag to resize"

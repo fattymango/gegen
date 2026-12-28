@@ -480,17 +480,30 @@ def focus(match_id: int):
     if not _is_rig(run):
         raise HTTPException(404, "only for a camera that never moves")
     cache = run / "focus.json"
+    pano = _pano_angles(run)
     if cache.exists() and cache.stat().st_mtime >= (run / "tracks.parquet").stat().st_mtime:
         got = json.loads(cache.read_text())
         if got.get("version") == FOCUS_VERSION:
-            return got
+            return {**got, "pano": pano}
     cap = cv2.VideoCapture(str(video))
     w, h = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
     cap.release()
     df = pd.read_parquet(run / "tracks.parquet", columns=["t", "kind", "team", "x0", "y0", "x1", "y1", "px", "py"])
     out = dict(version=FOCUS_VERSION, step=follow.STEP_S, points=follow.track(df, w, h))
     cache.write_text(json.dumps(out))
-    return out
+    return {**out, "pano": pano}
+
+
+def _pano_angles(run):
+    """The panorama's angles, for drawing a straight (pinhole) view of it: radians across its width and height and
+    the angle below the horizon of its top row (gegen.rig.Pano). None for a camera that isn't such a panorama."""
+    import numpy as np
+    from . import rig as R
+    f = run / "camera_C.npy"
+    if not f.exists():
+        return None
+    p = R.Pano(np.load(f))
+    return dict(across=p.w / p.f, down=p.h / p.f, top=p.el0)
 
 
 @app.get("/api/players/{player_id}/heat")
