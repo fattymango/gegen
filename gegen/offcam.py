@@ -502,7 +502,9 @@ def drawn(df, tl, L=105.0, W=68.0):
     p = p.sort_values(["id", "t"])
     dt, step = p.groupby("id").t.diff(), np.hypot(p.groupby("id").px.diff(), p.groupby("id").py.diff())
     cut = (p.id != p.id.shift()) | (step > DRAW_SLACK_M + MAX_RUN_MS * dt) | (dt > DRAW_HOLD_S + 1e-6)   # ...or after a gap
+    jumped = cut & (p.id == p.id.shift())   # a dot that starts where its piece jumped (or came back after a gap)
     p = p.assign(piece=p.id, id=DOT_ID0 + cut.cumsum())
+    jumped = set(p.id[jumped])
     p = p[p.groupby("id").t.transform("size") >= DRAW_MIN_N]
     out = []
     for pid, g in p.groupby("id"):
@@ -522,7 +524,9 @@ def drawn(df, tl, L=105.0, W=68.0):
         # whole-pitch view: a dot mostly without a player's name, living by a touchline, is bench staff (coaches in dark
         # tops took a team's kit colour: dots on the far line all match on the two-lens Vole clip)
         from .roles import by_whole_line
-        g = d.assign(line=by_whole_line(d.px, d.py), named=d.person >= 0).groupby("piece")
+        # A name doesn't save a dot that began with a jump: the piece leapt from a player onto staff by the line and kept
+        # his name (coaches behind the goal line, Vole 10:14 and 11:34); a corner taker walks to the flag, no jump
+        g = d.assign(line=by_whole_line(d.px, d.py), named=(d.person >= 0) & ~d.piece.isin(jumped)).groupby("piece")
         staff = g.line.transform("mean").ge(0.5) & g.named.transform("mean").lt(0.5)   # (a name can land on him briefly)
         d = d[~staff]
     role = tl.groupby("person").role.first()
