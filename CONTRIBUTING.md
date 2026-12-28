@@ -4,6 +4,22 @@ Thanks for helping. Gegen is open source under the **GNU Affero General Public L
 anyone can use, change and host it, and anyone who runs a changed version as a network service must offer its
 source to that service's users.
 
+## Picking an issue
+
+1. Look at the [roadmap](ROADMAP.md). Hard goals are **epics** (label `epic`); the small steps under each epic are
+   the issues to pick. `single-camera` or `panorama` says which footage it's for; `pitch`, `identity`, `shots`, ...
+   say which part of Gegen it touches. `good first issue` is a small, well-defined start.
+   Quick searches: [epics](https://github.com/fattymango/gegen/issues?q=is%3Aopen+label%3Aepic), [good first issues](https://github.com/fattymango/gegen/issues?q=is%3Aopen+label%3A%22good+first+issue%22),
+   [help wanted](https://github.com/fattymango/gegen/issues?q=is%3Aopen+label%3A%22help+wanted%22), [single camera](https://github.com/fattymango/gegen/issues?q=is%3Aopen+label%3Asingle-camera), [panorama](https://github.com/fattymango/gegen/issues?q=is%3Aopen+label%3Apanorama).
+   `research` means try ideas and measure before building; `needs-gpu` and `needs-footage` say what you need to test.
+2. Comment on the issue that you're taking it, so two people don't do the same work. If nobody has said anything
+   for two weeks, it's free again.
+3. For anything bigger than a small fix, say in the issue how you plan to do it before writing a lot of code.
+4. Open a pull request against `main` that says `Fixes #N`. Only the maintainer merges.
+
+Ideas that aren't on the list are welcome: open an Idea and say which epic it belongs to. Some things are out of scope on purpose (see the roadmap's
+"Not planned").
+
 ## Contributor licence agreement
 
 The project is also offered as a hosted service and may be licensed commercially to organisations that cannot

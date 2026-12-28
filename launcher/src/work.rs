@@ -89,6 +89,15 @@ fn job(o: &Opts, ui: &Ui, rx: &Receiver<Msg>) -> Res<()> {
         }
     };
 
+    // Gegen still running (this window's, or one left behind): close it, or the update would be skipped
+    if installed && server_up() {
+        if let Some((tag, _)) = &latest {
+            if is_update(tag, version.as_deref()) {
+                w.step("Closing the running Gegen to update it");
+                kill_server(ui);
+            }
+        }
+    }
     // a newer launcher first, so it is the one that installs the new app
     if let Some((tag, assets)) = &latest {
         if cfg!(windows) && newer(tag, VERSION) {
@@ -521,7 +530,7 @@ fn uninstall(root: &Path, delete_matches: bool) -> String {
 fn start(root: &Path, ui: &Ui, rx: &Receiver<Msg>, w: &mut Work) -> Res<()> {
     if server_up() {
         open_browser();
-        ui.set(Screen::Running);
+        ui.set(Screen::Running { update: None });
         return wait_running(None, rx);
     }
     w.step("Starting Gegen");
@@ -550,15 +559,34 @@ fn start(root: &Path, ui: &Ui, rx: &Receiver<Msg>, w: &mut Work) -> Res<()> {
         std::thread::sleep(Duration::from_millis(300));
     }
     open_browser();
-    ui.set(Screen::Running);
+    ui.set(Screen::Running { update: None });
     wait_running(Some(ui), rx)
 }
 
-/// While Gegen runs: until it stops by itself or the user presses Stop.
+const UPDATE_EVERY: Duration = Duration::from_secs(3600);   // while Gegen runs, look for a new release this often
+
+/// While Gegen runs: until it stops by itself or the user presses Stop. A newer release shows an Update button;
+/// pressing it closes Gegen and opens this app again, which updates (see run) and starts the new version.
 fn wait_running(ui: Option<&Ui>, rx: &Receiver<Msg>) -> Res<()> {
+    let mut checked: Option<Instant> = None;
     loop {
+        if checked.map_or(true, |t| t.elapsed() > UPDATE_EVERY) {
+            checked = Some(Instant::now());
+            if let (Some(ui), Some(tag)) = (ui, update_available()) {
+                ui.set(Screen::Running { update: Some(tag) });
+            }
+        }
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(Msg::Open) => open_browser(),
+            Ok(Msg::Update) => {
+                if let Some(ui) = ui {
+                    kill_server(ui);
+                    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+                    quiet(&mut Command::new(me)).spawn().map_err(|e| format!("Can't restart to update: {e}"))?;
+                    ui.set(Screen::Close);
+                }
+                return Ok(());
+            }
             Ok(Msg::Stop) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(ui) = ui {
                     stop(ui);
@@ -578,9 +606,55 @@ fn wait_running(ui: Option<&Ui>, rx: &Receiver<Msg>) -> Res<()> {
 
 pub fn stop(ui: &Ui) {
     if let Some(mut c) = ui.child.lock().unwrap().take() {
+        // the venv's python.exe only starts the real Python as its child: killing it alone left Gegen running, and
+        // the next start then found it up and skipped the update
+        #[cfg(windows)]
+        let _ = quiet(Command::new("taskkill").args(["/F", "/T", "/PID", &c.id().to_string()])).status();
         let _ = c.kill();
         let _ = c.wait();
     }
+}
+
+/// Stop Gegen however it was started: this window's process tree, then whatever still serves Gegen's port.
+fn kill_server(ui: &Ui) {
+    stop(ui);
+    #[cfg(windows)]
+    if let Ok(out) = quiet(Command::new("netstat").args(["-ano", "-p", "tcp"])).output() {
+        for pid in listening_pids(&String::from_utf8_lossy(&out.stdout), PORT) {
+            let _ = quiet(Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()])).status();
+        }
+    }
+    let t0 = Instant::now();
+    while server_up() && t0.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Process ids listening on a local TCP port, from `netstat -ano` output.
+fn listening_pids(netstat: &str, port: u16) -> Vec<u32> {
+    let suffix = format!(":{port}");
+    let mut out: Vec<u32> = netstat
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 5 && f[0] == "TCP" && f[1].ends_with(&suffix) && f[3] == "LISTENING").then(|| f[4].parse().ok()).flatten()
+        })
+        .filter(|&p| p != 0)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Is release `tag` an update for this launcher or for the installed app (its VERSION file)?
+fn is_update(tag: &str, app: Option<&str>) -> bool {
+    (cfg!(windows) && newer(tag, VERSION)) || app.map_or(true, |v| v != "local" && newer(tag, v))
+}
+
+/// The newest release's tag when it is an update (none when offline).
+pub fn update_available() -> Option<String> {
+    let app = fs::read_to_string(home().join("VERSION")).ok().map(|s| s.trim().to_string());
+    latest_release().ok().map(|(t, _)| t).filter(|t| is_update(t, app.as_deref()))
 }
 
 pub fn server_up() -> bool {
@@ -706,6 +780,19 @@ mod tests {
         assert!(newer("v1.0.0", "0.2.0"));
         assert!(!newer("v0.2.0", "0.2.0"));
         assert!(!newer("v0.1.9", "0.2.0"));
+        assert!(is_update("v0.2.4", Some("0.2.3")) && !is_update("v0.2.3", Some("0.2.3")) || cfg!(windows));
+        assert!(!is_update("v0.2.4", Some("local")) || cfg!(windows));   // a test build stays as it is
+    }
+
+    #[test]
+    fn port_owners() {
+        let netstat = "\r\nActive Connections\r\n\r\n  Proto  Local Address          Foreign Address        State           PID\r\n\
+              TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1032\r\n\
+              TCP    127.0.0.1:8000         0.0.0.0:0              LISTENING       13724\r\n\
+              TCP    127.0.0.1:8000         127.0.0.1:51234        ESTABLISHED     13724\r\n\
+              TCP    127.0.0.1:18000        0.0.0.0:0              LISTENING       999\r\n";
+        assert_eq!(listening_pids(netstat, 8000), vec![13724]);
+        assert_eq!(listening_pids(netstat, 9000), Vec::<u32>::new());
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub enum Screen {
     Checking,
     Checked { checks: Vec<String>, verdict: Verdict, check_only: bool },
     Working { title: String, done: Vec<String>, step: String, progress: Option<f32>, detail: String },
-    Running,
+    Running { update: Option<String> }, // update: a newer release to offer (its tag)
     Failed(String),
     Uninstall { folder: String },
     Done(String),
@@ -49,6 +49,7 @@ pub enum Msg {
     Go,
     Open,
     Stop,
+    Update,
     Uninstall { delete_matches: bool },
 }
 
@@ -83,8 +84,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     let opts = work::Opts { check_only: has("--check"), uninstall: has("--uninstall"), no_update: has("--no-update"), yes: has("--yes") };
-    if !opts.check_only && !opts.uninstall && work::server_up() {
-        work::open_browser(); // already running: just show it
+    // already running and up to date: just show it (with a newer release out, the window closes it and updates)
+    if !opts.check_only && !opts.uninstall && work::server_up() && (opts.no_update || work::update_available().is_none()) {
+        work::open_browser();
         return;
     }
     #[cfg(windows)]

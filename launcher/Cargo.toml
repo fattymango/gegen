@@ -1,6 +1,6 @@
 [package]
 name = "gegen"
-version = "0.2.3"   # = the release tag; the launcher updates to the newest GitHub release
+version = "0.2.4"   # = the release tag; the launcher updates to the newest GitHub release
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Installs, updates and starts Gegen"
