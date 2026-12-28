@@ -19,7 +19,10 @@ const PROMPT_AFTER_S = 2.5   // ask about an unreviewed shot once it has played 
 const PROMPT_WINDOW_S = 4    // ...if playback passes through this window after it (seeking far past it doesn't ask)
 // Follow view: the panorama shown this many times the player's height, more when the play is far away (it looks
 // smaller there), as a camera operator zooms: from the play's height in the picture (0 = top)
-const followZoom = (fy: number) => Math.min(2.5, Math.max(1.6, 3.2 - 3 * fy))   // (3x lost the ball on long passes)
+// zoom by how far away the play is (fy: 0 top of the picture); 2x at most so the whole move stays in shot (3x lost
+// the ball on long passes, 2.5x cut the far touchline off)
+const followZoom = (fy: number) => Math.min(2, Math.max(1.4, 2.6 - 2.4 * fy))
+const FOLLOW_AT = 0.6   // the play sits a little below the middle, leaving room for the far side of it
 
 const Ico = ({ d, fill }: { d: string; fill?: boolean }) => (
   <svg className="i" viewBox="0 0 16 16" aria-hidden style={fill ? { fill: 'currentColor', stroke: 'none' } : undefined}><path d={d} /></svg>
@@ -113,7 +116,7 @@ export default function VideoPlayer({ match: m, media, setMedia, video, onChange
       const fx = f.points[a][1] + (f.points[c][1] - f.points[a][1]) * (i - a), fy = f.points[a][2] + (f.points[c][2] - f.points[a][2]) * (i - a)
       const bw = b.clientWidth, bh = bw * 9 / 16, hh = bh * followZoom(fy), ww = hh * v.videoWidth / v.videoHeight
       const left = ww <= bw ? (bw - ww) / 2 : Math.min(0, Math.max(bw - ww, bw / 2 - fx * ww))
-      const top = Math.min(0, Math.max(bh - hh, bh / 2 - fy * hh))
+      const top = Math.min(0, Math.max(bh - hh, bh * FOLLOW_AT - fy * hh))
       Object.assign(v.style, { width: `${ww}px`, height: `${hh}px`, left: `${left}px`, top: `${top}px` })
     }
     tick()
