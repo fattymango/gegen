@@ -464,6 +464,8 @@ DRAW_HOLD_S = 0.5    # a piece missed this long or less between two of its boxes
 DRAW_SLACK_M = 1.0   # ...a box further than this + MAX_RUN_MS * dt from the piece's last box starts a new dot
 DOT_ID0 = 20_000_000  # dot ids (a piece, cut at jumps) start here
 KIT_N = 9            # kit colour check: rolling median over this many of a piece's boxes
+STILL_S, STILL_M, STILL_MS = 10.0, 3.5, 1.0   # whole view: a dot by a line this long, within this spread (m) or this slow
+                                              # on average (m/s), is staff even with a name
 DRAW_OFF_M = 1.0     # boxes whose feet map further than this off the pitch (bench, spectators, mapping slips): not drawn
 
 
@@ -531,6 +533,21 @@ def drawn(df, tl, L=105.0, W=68.0):
         goal = ((d.px < WHOLE_LINE_M) | (d.px > L - WHOLE_LINE_M)) & ((d.py - W / 2).abs() > P.MARK["gbox_w"] / 2)   # corners too
         g = d.assign(line=by_whole_line(d.px, d.py), named=(d.person >= 0) & ~(d.piece.isin(jumped) & goal)).groupby("piece")
         staff = g.line.transform("mean").ge(0.5) & g.named.transform("mean").lt(0.5)   # (a name can land on him briefly)
+        # ...and, name or not, a dot standing still by a line: coaches at the bench carried players' names for minutes
+        # (Vole: 5 of 6 checked); wingers on the line move 6-16 m at 1.2-2.6 m/s
+        o = d.sort_values("t")
+        step = np.hypot(o.groupby("piece").px.diff(), o.groupby("piece").py.diff()).groupby(o.piece).sum()
+        h = o.groupby("piece").agg(dur=("t", lambda t: t.max() - t.min()), sx=("px", "std"), sy=("py", "std"))
+        still = (h.dur >= STILL_S) & ((np.hypot(h.sx, h.sy) < STILL_M) | (step / h.dur.clip(lower=1e-6) < STILL_MS))
+        # only by the benches' touchline (the one more still dots stand on) and the goal lines: a player waiting on the
+        # other touchline at a dead ball stood still 14 s (Vole 23:46)
+        far = o.groupby("piece").py.median() < W / 2
+        on_line = d.assign(line=by_whole_line(d.px, d.py)).groupby("piece").line.mean() >= 0.5
+        bench_far = h.dur[still & on_line & far].sum() >= h.dur[still & on_line & ~far].sum()
+        other = (d.py > W - WHOLE_LINE_M) if bench_far else (d.py < WHOLE_LINE_M)
+        other = (other & (d.px > WHOLE_LINE_M) & (d.px < L - WHOLE_LINE_M)).groupby(d.piece).mean() >= 0.5
+        still &= ~other.reindex(still.index).fillna(False)
+        staff |= g.line.transform("mean").ge(0.5) & d.piece.map(still).fillna(False).astype(bool)
         d = d[~staff]
     role = tl.groupby("person").role.first()
     frame = pd.concat([df[["t", "frame"]], tl[["t", "frame"]]]).groupby("t").frame.first()
