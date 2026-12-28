@@ -115,12 +115,15 @@ def test_whole_pitch_staff_by_the_line_lose_a_name_that_jumped_onto_them():
             for k in range(20)]   # the whole pitch in view
     jump = pd.DataFrame(dict(t=t, frame=np.arange(60), kind="player", team=0, person=100, id=50,
                              px=np.where(t < 2, 70.0, 104.0), py=np.where(t < 2, 30.0, 60.0)))   # leaps onto a coach
+    flag = jump.assign(id=53, person=103, py=np.where(t < 2, 30.0, 67.5))                        # ...or at the corner flag
     walk = pd.DataFrame(dict(t=t, frame=np.arange(60), kind="player", team=1, person=101, id=51,
                              px=np.minimum(90 + 7 * t, 104.0), py=67.0))                         # walks to take a corner
     wing = jump.assign(id=52, person=102, team=1, px=np.where(t < 2, 40.0, 50.0), py=np.where(t < 2, 20.0, 1.0))  # winger
-    d = O.drawn(pd.concat(fill + [jump, walk, wing]), pd.concat([tl, tl.assign(person=101, team=1), tl.assign(person=102, team=1)]))
+    d = O.drawn(pd.concat(fill + [jump, walk, wing, flag]),
+                pd.concat([tl, tl.assign(person=101, team=1), tl.assign(person=102, team=1), tl.assign(person=103)]))
     d = d[d.drawn]
     assert not ((d.px > 100) & (d.py.between(55, 65))).any()   # no dot on the coach
+    assert not ((d.person == 103) & (d.px > 100)).any()       # no dot on the coach at the flag
     assert ((d.px > 100) & (d.py > 65)).any()                  # the corner taker keeps his
     assert (d[d.py < 2].person == 102).any()                   # a winger's piece that jumped along the touchline too
 

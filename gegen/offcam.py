@@ -523,11 +523,12 @@ def drawn(df, tl, L=105.0, W=68.0):
     if df[df.kind == "player"].groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS:
         # whole-pitch view: a dot mostly without a player's name, living by a touchline, is bench staff (coaches in dark
         # tops took a team's kit colour: dots on the far line all match on the two-lens Vole clip)
+        from . import pitch as P
         from .roles import WHOLE_LINE_M, by_whole_line
         # On a goal line wide of the goal a name doesn't save a dot that began with a jump: the piece leapt from a player
         # onto staff there and kept his name (Vole 10:14, 11:34; a corner taker walks to the flag, no jump). Not on the
         # touchlines: wingers' pieces jump there too (that cut 5% of the dots)
-        goal = by_whole_line(d.px, d.py) & ~by_whole_line(d.px.clip(WHOLE_LINE_M + 1, L - WHOLE_LINE_M - 1), d.py)
+        goal = ((d.px < WHOLE_LINE_M) | (d.px > L - WHOLE_LINE_M)) & ((d.py - W / 2).abs() > P.MARK["gbox_w"] / 2)   # corners too
         g = d.assign(line=by_whole_line(d.px, d.py), named=(d.person >= 0) & ~(d.piece.isin(jumped) & goal)).groupby("piece")
         staff = g.line.transform("mean").ge(0.5) & g.named.transform("mean").lt(0.5)   # (a name can land on him briefly)
         d = d[~staff]
