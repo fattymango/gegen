@@ -465,7 +465,7 @@ def tracking(match_id: int, t0: float = Query(0, ge=0), t1: float = Query(60, ge
     return dict(t0=t0, t1=t1, frames=frames)
 
 
-FOCUS_VERSION = 4   # bump when gegen.follow changes: cached focus.json files are recomputed
+FOCUS_VERSION = 5   # bump when gegen.follow changes: cached focus.json files are recomputed
 
 
 @app.get("/api/matches/{match_id}/focus")
@@ -487,7 +487,7 @@ def focus(match_id: int):
     cap = cv2.VideoCapture(str(video))
     w, h = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
     cap.release()
-    df = pd.read_parquet(run / "tracks.parquet", columns=["t", "kind", "x0", "y0", "x1", "y1", "px", "py"])
+    df = pd.read_parquet(run / "tracks.parquet", columns=["t", "kind", "team", "x0", "y0", "x1", "y1", "px", "py"])
     out = dict(version=FOCUS_VERSION, step=follow.STEP_S, points=follow.track(df, w, h))
     cache.write_text(json.dumps(out))
     return out

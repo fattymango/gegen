@@ -15,6 +15,9 @@ BALL_NEAR_N = 2
 BALL_W = 0.5         # ...this far from the crowd's middle towards the ball
 SMOOTH_S = 1.0       # time constant of the camera's own movement (both ways in time: no lag)
 MAX_PAN = 0.1        # share of the picture's width (and height) the view moves per second at most: it pans, never cuts
+KEEP_U, KEEP_V = 0.25, 0.12   # that ball stays this close to the aim (shares of the picture's height: the app's tightest
+                              # zoom shows +-0.36 x +-0.2 of it), so it's never out of the picture...
+BALL_HOLD_S = 2.0    # ...and where it was last seen is kept this long when it drops out (two-lens Vole 9:40, 11:20)
 
 
 def _smooth(x, step, tau):
@@ -56,6 +59,8 @@ def track(df, w, h, step=STEP_S):
     b = ball.groupby(np.round(ball.t / step).astype(int))[["u", "v", "px", "py"]].median()
     out = np.zeros((len(grid), 2))
     last = np.array([w / 2, h / 2])
+    keep, seen = None, -np.inf
+    keep_r = np.array([KEEP_U, KEEP_V]) * h
     for i in range(len(grid)):
         g = by_bin.get(i)
         if g is None or not len(g):
@@ -67,7 +72,10 @@ def track(df, w, h, step=STEP_S):
         if i in b.index:
             r = b.loc[i]
             if (np.hypot(g[:, 2] - r.px, g[:, 3] - r.py) < BALL_NEAR_M).sum() >= BALL_NEAR_N:
-                aim = aim + BALL_W * (np.array([r.u, r.v]) - aim)
+                keep, seen = np.array([r.u, r.v]), grid[i]
+                aim = aim + BALL_W * (keep - aim)
+        if keep is not None and grid[i] - seen <= BALL_HOLD_S:
+            aim = np.clip(aim, keep - keep_r, keep + keep_r)
         out[i] = last = aim
     out[:, 0] = _limit(_smooth(out[:, 0], step, SMOOTH_S), step, MAX_PAN * w)
     out[:, 1] = _limit(_smooth(out[:, 1], step, SMOOTH_S), step, MAX_PAN * h)

@@ -32,4 +32,13 @@ play = np.mean([1005 + 10 * j for j in range(12)])
 assert np.abs(u[6:14] - (play + F.BALL_W * (1100 - play))).max() < 40, u[6:14]   # leans to the ball among the players
 assert np.abs(u[18:22] - play).max() < 200, u[18:22]   # a ball alone by the keeper doesn't pull the view across
 assert np.abs(np.diff(u)).max() <= F.MAX_PAN * W_PX * F.STEP_S + 1   # pans, never cuts
+
+rows = []   # a long ball: the crowd stays at 1000 px, the ball and two players run off to 2500 px
+for k in range(400):
+    t = k / 20
+    far = t >= 8
+    rows += crowd(t, 1000, 40, 14) + crowd(t, 2500 if far else 1050, 80 if far else 42, 2)
+    rows.append(ball(t, 2505 if far else 1060, 80.5 if far else 42.5))
+u = view(rows)
+assert np.abs(u[24:34] - 2505).max() <= F.KEEP_U * H_PX + 10, u[24:34]   # the ball never leaves the picture
 print("ok")

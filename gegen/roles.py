@@ -103,6 +103,16 @@ LINESMAN_SHARE = 0.85    # ...for this share of a long track (wingers visit the 
 LINESMAN_MIN_ROWS = 150  # ~10 s at 15 analysed fps
 WHOLE_LINE_M = 5.0       # whole-pitch views: the band is wider, since at the far touchline a pixel is ~0.5 m deep and
                          # coaches at the benches mapped 3-4 m inside it (two-lens Vole clip: dots on the board)
+
+
+def by_whole_line(px, py):
+    """Whole-pitch views: feet in the band along a touchline, or along a goal line wide of the goal area (coaches by the
+    corner flag on the two-lens Vole clip; a keeper stays in front of his goal)."""
+    wide = np.abs(np.asarray(py) - P.W / 2) > P.MARK["gbox_w"] / 2
+    return ((py < WHOLE_LINE_M) | (py > P.W - WHOLE_LINE_M)
+            | (wide & ((px < WHOLE_LINE_M) | (px > P.L - WHOLE_LINE_M))))
+
+
 OWN_KIT_RATIO = 0.5      # a shirt this much closer to its team's kit than to the other's is clearly that team: not an official
 OFFICIAL_RATIO = 0.7     # a shirt this much closer to the linesmen's colour than to either kit is an official (one kit for all)
 REF_OVERLAP = 0.1        # ...but there is one referee: a track overlapping a more referee-like one for longer than this share is a player
@@ -162,7 +172,7 @@ def mark_officials(df):
     clearly_team = own < OWN_KIT_RATIO * other
     on_line = ((p.py < LINESMAN_M) | (p.py > W - LINESMAN_M)).groupby(p.id).mean().reindex(shirt.index)
     if p.groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS:   # whole pitch in view all match (gegen.rig)
-        on_line = ((p.py < WHOLE_LINE_M) | (p.py > W - WHOLE_LINE_M)).groupby(p.id).mean().reindex(shirt.index)
+        on_line = by_whole_line(p.px, p.py).groupby(p.id).mean().reindex(shirt.index)
         ids = whole_pitch_officials(p, shirt, team, n, on_line, kits)
         m = df.id.isin(ids) & (df.kind == "player") & ~df.keeper
         df.loc[m, "team"], df.loc[m, "official"] = -1, True
