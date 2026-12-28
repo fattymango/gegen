@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, uploadVideo, type Job } from './api'
+import { api, uploadLensFile, uploadVideo, type Job } from './api'
+import PanoPitchDialog from './PanoPitchDialog'
 
 const ACTIVE = new Set(['uploading', 'queued', 'running'])
 const mb = (b?: number) => b == null ? '' : b > 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`
@@ -15,6 +16,9 @@ export default function Uploads({ onReady }: { onReady: () => void }) {
   const [sending, setSending] = useState<{ name: string; f: number; abort: () => void } | null>(null)
   const [error, setError] = useState('')
   const [over, setOver] = useState(false)
+  const [mode, setMode] = useState<'single' | 'pano' | 'rig'>('single')
+  const [marking, setMarking] = useState<Job | null>(null)
+  const [lenses, setLenses] = useState<{ left: File[]; right: File[] }>({ left: [], right: [] })
   const input = useRef<HTMLInputElement>(null)
   const seenDone = useRef(new Set<string>())
 
@@ -40,10 +44,39 @@ export default function Uploads({ onReady }: { onReady: () => void }) {
   }
   const start = async () => {
     if (!file) return
-    const up = uploadVideo(file, { title: title.trim() || undefined, played_on: date || undefined }, f => setSending(s => s && { ...s, f }))
+    const up = uploadVideo(file, { title: title.trim() || undefined, played_on: date || undefined, kind: mode === 'pano' ? 'pano' : undefined }, f => setSending(s => s && { ...s, f }))
     setSending({ name: file.name, f: 0, abort: up.abort })
     setFile(null)
     try { await up.done; await refresh() } catch (e) { setError(String((e as Error).message ?? e)) } finally { setSending(null) }
+  }
+  const isVideo = (f: File) => f.type.startsWith('video/') || /\.(mp4|mov|mkv|avi|m4v|webm)$/i.test(f.name)
+  const pickLens = (lens: 'left' | 'right', fs: FileList | null) => {
+    const files = [...(fs ?? [])]
+    const bad = files.find(f => !isVideo(f))
+    if (bad) { setError(`${bad.name} isn't a video file.`); return }
+    setError('')
+    // a camera splits a long recording into numbered files: their names sort in recording order
+    setLenses(l => ({ ...l, [lens]: files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })) }))
+    if (!title && files[0]) setTitle('Two-lens match')
+  }
+  const startRig = async () => {
+    const all = [...lenses.left.map((f, i) => ['left', i, f] as const), ...lenses.right.map((f, i) => ['right', i, f] as const)]
+    const total = all.reduce((a, [, , f]) => a + f.size, 0)
+    let sent = 0, abort = () => {}, stopped = false
+    setSending({ name: `${all.length} lens files`, f: 0, abort: () => { stopped = true; abort() } })
+    try {
+      const job = await api.newRigUpload({ left: lenses.left.map(f => f.name), right: lenses.right.map(f => f.name), title: title.trim() || undefined, played_on: date || undefined })
+      for (const [lens, i, f] of all) {   // one at a time: the disk writes one file well, several badly
+        if (stopped) throw new Error('upload cancelled')
+        const up = uploadLensFile(job.id, lens, i, f, x => setSending(s => s && { ...s, name: `${lens} lens: ${f.name}`, f: (sent + x * f.size) / total }))
+        abort = up.abort
+        await up.done
+        sent += f.size
+      }
+      await api.startRigUpload(job.id)
+      setLenses({ left: [], right: [] }); setTitle(''); setMode('single')
+      await refresh()
+    } catch (e) { setError(String((e as Error).message ?? e)) } finally { setSending(null) }
   }
   const act = (p: Promise<unknown>) => p.then(refresh).catch(e => setError(String(e.message ?? e)))
   const shown = queueOrder(jobs.filter(j => j.state !== 'uploading'))
@@ -53,14 +86,40 @@ export default function Uploads({ onReady }: { onReady: () => void }) {
     <div className="uploads">
       <section className={`card dropzone ${over ? 'over' : ''}`} aria-label="Upload a match"
                onDragOver={e => { e.preventDefault(); setOver(true) }} onDragLeave={() => setOver(false)}
-               onDrop={e => { e.preventDefault(); setOver(false); pick(e.dataTransfer.files[0]) }}>
+               onDrop={e => { e.preventDefault(); setOver(false); mode !== 'rig' && pick(e.dataTransfer.files[0]) }}>
         <input ref={input} type="file" accept="video/*,.mp4,.mov,.mkv,.m4v" hidden onChange={e => { pick(e.target.files?.[0]); e.target.value = '' }} />
         {!file && !sending && (
+          <div className="dz-mode" role="radiogroup" aria-label="What was the match filmed with?">
+            <button role="radio" aria-checked={mode === 'single'} className={mode === 'single' ? 'on' : ''} onClick={() => setMode('single')}>Follow cam (Veo)</button>
+            <button role="radio" aria-checked={mode === 'pano'} className={mode === 'pano' ? 'on' : ''} onClick={() => setMode('pano')}>Panorama or fixed camera</button>
+            <button role="radio" aria-checked={mode === 'rig'} className={mode === 'rig' ? 'on' : ''} onClick={() => setMode('rig')}>Two lenses (left + right)</button>
+          </div>
+        )}
+        {!file && !sending && mode === 'rig' && (
+          <form className="dz-form rig" onSubmit={e => { e.preventDefault(); startRig() }}>
+            <p className="muted small span">Two cameras side by side on one mast, one filming each half. Pick each lens's video files; a long recording split into several files is fine. Gegen lines them up, finds the pitch and does the rest.</p>
+            {(['left', 'right'] as const).map(lens => (
+              <label key={lens}>{lens === 'left' ? 'Left lens' : 'Right lens'} <span className="muted">(the camera filming the {lens} half)</span>
+                <input type="file" accept="video/*,.mp4,.mov,.mkv,.m4v" multiple onChange={e => { pickLens(lens, e.target.files); e.target.value = '' }} />
+                {lenses[lens].length > 0 && <span className="muted small">{lenses[lens].map(f => `${f.name} (${mb(f.size)})`).join(' → ')}</span>}
+              </label>
+            ))}
+            <label>Match name<input value={title} onChange={e => setTitle(e.target.value)} maxLength={120} /></label>
+            <label>Date <span className="muted">(optional)</span><input type="date" value={date} onChange={e => setDate(e.target.value)} /></label>
+            <div className="dz-actions">
+              <button type="button" className="ghost" onClick={() => { setMode('single'); setLenses({ left: [], right: [] }) }}>Cancel</button>
+              <button className="primary" disabled={!lenses.left.length || !lenses.right.length}>Start processing</button>
+            </div>
+          </form>
+        )}
+        {!file && !sending && mode !== 'rig' && (
           <div className="dz-empty">
             <span className="dz-icon" aria-hidden><svg className="i" viewBox="0 0 16 16"><path d="M8 11V2.5M4.5 6L8 2.5 11.5 6M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2" /></svg></span>
             <div>
               <h2>Add a match</h2>
-              <p>Drop your Veo video here, or <button className="linkish" onClick={() => input.current?.click()}>choose a file</button>. Gegen finds the players, the ball and the pitch by itself.</p>
+              {mode === 'pano'
+                ? <p>Drop a panorama or a video from a camera that never moves, or <button className="linkish" onClick={() => input.current?.click()}>choose a file</button>. You mark a few pitch spots once, then Gegen does the rest.</p>
+                : <p>Drop your Veo video here, or <button className="linkish" onClick={() => input.current?.click()}>choose a file</button>. Gegen finds the players, the ball and the pitch by itself.</p>}
             </div>
             <button className="primary" onClick={() => input.current?.click()}>Upload video</button>
           </div>
@@ -89,7 +148,8 @@ export default function Uploads({ onReady }: { onReady: () => void }) {
       {shown.map(j => j.state === 'queued'
         ? <QueuedCard key={j.id} job={j} place={waiting.indexOf(j)} running={shown.some(x => x.state === 'running')} onCancel={() => act(api.cancelJob(j.id))} />
         : <JobCard key={j.id} job={j} onCancel={() => act(api.cancelJob(j.id))} onRetry={() => act(api.retryJob(j.id))}
-                   onDismiss={() => act(api.dismissJob(j.id))} />)}
+                   onDismiss={() => act(api.dismissJob(j.id))} onMark={() => setMarking(j)} />)}
+      {marking && <PanoPitchDialog job={marking} onClose={() => setMarking(null)} onSaved={refresh} />}
     </div>
   )
 }
@@ -144,14 +204,14 @@ export function ProcessingBadge() {
   )
 }
 
-function JobCard({ job: j, onCancel, onRetry, onDismiss }: { job: Job; onCancel: () => void; onRetry: () => void; onDismiss: () => void }) {
+function JobCard({ job: j, onCancel, onRetry, onDismiss, onMark }: { job: Job; onCancel: () => void; onRetry: () => void; onDismiss: () => void; onMark: () => void }) {
   const [details, setDetails] = useState(false)
   const [now, setNow] = useState(Date.now() / 1000)
   useEffect(() => { if (j.state !== 'running') return; const t = window.setInterval(() => setNow(Date.now() / 1000), 1000); return () => window.clearInterval(t) }, [j.state])
   const cur = j.stages.find(s => s.key === j.stage)
   const pct = Math.round(j.progress * 100)
   const elapsed = j.started ? (j.finished ?? now) - j.started : 0
-  const status = { uploading: 'Uploading', queued: 'Waiting', running: 'Processing', done: 'Ready', failed: 'Stopped', cancelled: 'Cancelled' }[j.state]
+  const status = { uploading: 'Uploading', queued: 'Waiting', running: 'Processing', needs_pitch: 'Needs you', done: 'Ready', failed: 'Stopped', cancelled: 'Cancelled' }[j.state]
   const info = j.video_info
   return (
     <section className={`card job ${j.state}`} aria-label={`${j.title}: ${status}`}>
@@ -199,7 +259,8 @@ function JobCard({ job: j, onCancel, onRetry, onDismiss }: { job: Job; onCancel:
       <div className="job-actions">
         {j.log.length > 0 && <button className="ghost" aria-expanded={details} onClick={() => setDetails(x => !x)}>{details ? 'Hide details' : 'Details'}</button>}
         <span className="spacer" />
-        {(j.state === 'running' || j.state === 'queued') && <button onClick={onCancel}>Cancel</button>}
+        {(j.state === 'running' || j.state === 'queued' || j.state === 'needs_pitch') && <button onClick={onCancel}>Cancel</button>}
+        {j.state === 'needs_pitch' && <button className="primary" onClick={onMark}>Mark the pitch</button>}
         {(j.state === 'failed' || j.state === 'cancelled') && <><button className="ghost" onClick={onDismiss}>Dismiss</button><button className="primary" onClick={onRetry}>Retry</button></>}
         {j.state === 'done' && <><button className="ghost" onClick={onDismiss}>Dismiss</button>
           {j.match_id && <a className="btn primary" href={`#/match/${j.match_id}`}>Open match</a>}</>}

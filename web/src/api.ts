@@ -20,12 +20,20 @@ export type Match = {
   id: number; title: string; played_on: string | null; duration_min: number; media: string[]
   pitch: [number, number]; teams: Team[]; players: Player[]; shots: Shot[]
   camera: { height: number; behind: number; level: 'good' | 'limited' | 'low' } | null   // from the stitched-view pitch fit
+  fixed_camera?: boolean   // a panorama / camera that never moves: the Follow view can zoom in on the play
 }
 export type PlayerDetail = Player & { match_id: number; shots: Shot[] }
 export type MatchEvent = {
-  t: number; kind: string; side: number; from_role: number; to_role: number
+  id: number; t: number; kind: string; side: number; from_role: number; to_role: number
   x0: number | null; y0: number | null; x1: number | null; y1: number | null
 }
+// event kinds as the API stores them -> what the app calls them (pass, turnover, contested are found; the rest set by a person)
+export const EVENT_KINDS: Record<string, string> = {
+  pass: 'Pass', 'through ball': 'Through ball', cross: 'Cross', tackle: 'Tackle', interception: 'Interception',
+  turnover: 'Lost ball', clearance: 'Clearance', save: 'Save', foul: 'Foul',
+}   // 'contested' (touch noise: hundreds a half) is left out, so it isn't shown
+export const PASS_KINDS = ['pass', 'through ball', 'cross']
+export const TURNOVER_KINDS = ['turnover', 'tackle', 'interception']
 export type Heat = { nx: number; ny: number; cells: number[][] }
 export type CalibFrame = { t: number; points: [number, number, number, number][] }   // pitch x, y (m), image u, v (px)
 export type Calibration = {
@@ -35,6 +43,7 @@ export type Calibration = {
   auto_report: { reason?: string } | null
 }
 export type PitchMap = {
+  rig?: { L: number; W: number }   // two lenses on a fixed mast: one pitch map for the whole match (gegen.rig)
   job: { state: string; step: string } | null; ready: boolean
   width?: number; height?: number; lines?: [number, number][][]; handles?: { name: string; label: string; u: number; v: number }[]; anchors?: { name: string; u: number; v: number }[]; tri?: [number, number, number][]
   rows?: [number[], number[]]   // display stretch: picture y knots, shown y knots (panofit Fitter.rows)
@@ -50,11 +59,12 @@ export type FrameItem = { key: string; pitch: string; t: number; status: 'good' 
 export type FrameDetail = FrameItem & { H: number[][]; share: number | null; parts: Record<string, number[][]>; kp: number[][]; label: { status: string; H: number[][] | null; M?: Record<string, number[][]> | null; Mw?: Record<string, number[][]> | null } | null }
 export type JobStage = { key: string; label: string; detail: string; state: 'pending' | 'running' | 'done' | 'skipped' | 'failed'; progress: number; started?: number; finished?: number }
 export type Job = {
-  id: string; state: 'uploading' | 'queued' | 'running' | 'done' | 'failed' | 'cancelled'; created: number; started?: number; finished?: number
+  id: string; kind?: 'rig' | 'pano' | null; state: 'uploading' | 'queued' | 'running' | 'needs_pitch' | 'done' | 'failed' | 'cancelled'; created: number; started?: number; finished?: number
   filename: string; title: string; size?: number; stages: JobStage[]; stage: string | null; progress: number; eta_s: number | null
   message: string; error: string | null; warnings: string[]; match_id: number | null; log: string[]
   video_info?: { width: number; height: number; fps: number; duration_s: number }
 }
+export type PanoPoints = { pitch: 'auto' | [number, number]; points: [string, number, number][] }
 export type Tool = 'pen' | 'arrow' | 'line' | 'ellipse' | 'rect' | 'circle'   // circle: older centre-and-radius drawings
 export type Shape = { tool: Tool; color: string; pts: [number, number][] }
 export type DrawingRec = { id: number; t: number; shapes: Shape[]; visible: boolean; duration: number }
@@ -85,9 +95,9 @@ async function send<T>(url: string, method: string, body?: unknown): Promise<T> 
 }
 
 /** Stream a video to the server (raw body, so the browser reports upload progress). */
-export function uploadVideo(file: File, meta: { title?: string; played_on?: string }, onProgress: (f: number) => void): { done: Promise<Job>; abort: () => void } {
+export function uploadVideo(file: File, meta: { title?: string; played_on?: string; kind?: 'pano' }, onProgress: (f: number) => void): { done: Promise<Job>; abort: () => void } {
   const xhr = new XMLHttpRequest()
-  const q = new URLSearchParams({ filename: file.name, ...(meta.title ? { title: meta.title } : {}), ...(meta.played_on ? { played_on: meta.played_on } : {}) })
+  const q = new URLSearchParams({ filename: file.name, ...(meta.title ? { title: meta.title } : {}), ...(meta.played_on ? { played_on: meta.played_on } : {}), ...(meta.kind ? { kind: meta.kind } : {}) })
   const done = new Promise<Job>((ok, bad) => {
     xhr.upload.onprogress = e => e.lengthComputable && onProgress(e.loaded / e.total)
     xhr.onload = () => xhr.status < 300 ? ok(JSON.parse(xhr.responseText)) : bad(new Error(JSON.parse(xhr.responseText || '{}').detail ?? `upload failed: ${xhr.status}`))
@@ -95,6 +105,20 @@ export function uploadVideo(file: File, meta: { title?: string; played_on?: stri
     xhr.onabort = () => bad(new Error('upload cancelled'))
   })
   xhr.open('PUT', `/api/uploads?${q}`)
+  xhr.send(file)
+  return { done, abort: () => xhr.abort() }
+}
+
+/** One lens file of a two-lens match into its slot (raw body, as uploadVideo). */
+export function uploadLensFile(jobId: string, lens: 'left' | 'right', index: number, file: File, onProgress: (f: number) => void): { done: Promise<Job>; abort: () => void } {
+  const xhr = new XMLHttpRequest()
+  const done = new Promise<Job>((ok, bad) => {
+    xhr.upload.onprogress = e => e.lengthComputable && onProgress(e.loaded / e.total)
+    xhr.onload = () => xhr.status < 300 ? ok(JSON.parse(xhr.responseText)) : bad(new Error(JSON.parse(xhr.responseText || '{}').detail ?? `upload failed: ${xhr.status}`))
+    xhr.onerror = () => bad(new Error('upload failed: the connection dropped'))
+    xhr.onabort = () => bad(new Error('upload cancelled'))
+  })
+  xhr.open('PUT', `/api/uploads/${jobId}/${lens}/${index}`)
   xhr.send(file)
   return { done, abort: () => xhr.abort() }
 }
@@ -136,14 +160,23 @@ const browserDrawings = {
 
 export const api = {
   jobs: () => get<Job[]>('/api/jobs'),
+  newRigUpload: (b: { left: string[]; right: string[]; title?: string; played_on?: string }) => send<Job>('/api/uploads/rig', 'POST', b),
+  startRigUpload: (id: string) => send<Job>(`/api/uploads/${id}/start`, 'POST'),
   cancelJob: (id: string) => send<Job>(`/api/jobs/${id}/cancel`, 'POST'),
   retryJob: (id: string) => send<Job>(`/api/jobs/${id}/retry`, 'POST'),
   dismissJob: (id: string) => send<{ dismissed: string }>(`/api/jobs/${id}`, 'DELETE'),
+  jobFrame: (id: string) => `/api/jobs/${id}/frame.jpg`,
+  focus: (matchId: number) => get<{ step: number; points: [number, number, number][] }>(`/api/matches/${matchId}/focus`),
+  pitchPreview: (id: string, b: PanoPoints) => send<{ lines: number[][][]; errors: number[]; L: number; W: number }>(`/api/jobs/${id}/pitchfit`, 'POST', b),
+  setJobPitch: (id: string, b: PanoPoints) => send<Job>(`/api/jobs/${id}/pitch`, 'POST', b),
   matches: () => get<MatchSummary[]>('/api/matches'),
   match: (id: number) => get<Match>(`/api/matches/${id}`),
   player: (id: number) => get<PlayerDetail>(`/api/players/${id}`),
   heat: (id: number, nx = 21, ny = 14) => get<Heat>(`/api/players/${id}/heat?nx=${nx}&ny=${ny}`),
   events: (matchId: number) => get<MatchEvent[]>(`/api/matches/${matchId}/events`),
+  addEvent: (matchId: number, e: { t: number; kind: string; side: number }) => send<MatchEvent>(`/api/matches/${matchId}/events`, 'POST', e),
+  editEvent: (id: number, fields: { t?: number; kind?: string; side?: number }) => send<MatchEvent>(`/api/events/${id}`, 'PATCH', fields),
+  deleteEvent: (id: number) => send<{ deleted: number }>(`/api/events/${id}`, 'DELETE'),
   savePlayer: async (id: number, name: string, number: number | null) => {
     const r = await fetch(`/api/players/${id}`, {
       method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, number }),
@@ -161,6 +194,7 @@ export const api = {
   setCalibration: (matchId: number, body: { pitch: [number, number] | 'auto'; frames: CalibFrame[] }) =>
     send<Calibration>(`/api/matches/${matchId}/calibration`, 'POST', body),
   pitchmap: (matchId: number) => get<PitchMap>(`/api/matches/${matchId}/pitchmap`),
+  rigCheck: (matchId: number, t?: number) => src(`/api/matches/${matchId}/rigcheck.jpg${t == null ? '' : `?t=${t.toFixed(1)}`}`),
   pitchmapImage: (matchId: number) => `/api/matches/${matchId}/pitchmap.jpg?stretch=1`,
   buildPitchmap: (matchId: number) => send<PitchMap>(`/api/matches/${matchId}/pitchmap/build`, 'POST', {}),
   pitchmapFrame: (matchId: number, t: number, pins: { name: string; u: number; v: number }[]) =>

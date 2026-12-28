@@ -23,6 +23,7 @@ def test_pass_then_turnover():
     ev = E.events(segs)
     assert list(ev.kind) == ["pass", "pass", "turnover", "pass", "pass"]
     assert (ev.frm.tolist(), ev.to.tolist()) == ([1, 2, 3, 4, 5], [2, 3, 4, 5, 6])
+    assert [E.turnover_kind(m) for m in (1.0, 5.0, 20.0)] == ["tackle", "turnover", "interception"]
     poss = E.possession_timeline(segs, 7.2)
     assert set(poss.team) == {0, 1}
 

@@ -108,6 +108,39 @@ def test_only_boxes_on_camera_are_drawn():
     assert 20 not in set(d[d.drawn].px.round()) and 50 in set(d[d.drawn].px.round())   # no dot on the referee
 
 
+def test_whole_pitch_staff_by_the_line_lose_a_name_that_jumped_onto_them():
+    t = np.round(np.arange(60) / 15, 4)
+    tl = pd.DataFrame(dict(t=t, frame=np.arange(60), person=100, team=0, role=4, px=70.0, py=30.0, seen=True, piece=-1))
+    fill = [pd.DataFrame(dict(t=t, frame=np.arange(60), kind="player", team=k % 2, person=-1, id=k, px=20.0 + 3 * k, py=20.0))
+            for k in range(20)]   # the whole pitch in view
+    jump = pd.DataFrame(dict(t=t, frame=np.arange(60), kind="player", team=0, person=100, id=50,
+                             px=np.where(t < 2, 70.0, 104.0), py=np.where(t < 2, 30.0, 60.0)))   # leaps onto a coach
+    flag = jump.assign(id=53, person=103, py=np.where(t < 2, 30.0, 67.5))                        # ...or at the corner flag
+    walk = pd.DataFrame(dict(t=t, frame=np.arange(60), kind="player", team=1, person=101, id=51,
+                             px=np.minimum(90 + 7 * t, 104.0), py=67.0))                         # walks to take a corner
+    wing = jump.assign(id=52, person=102, team=1, px=np.where(t < 2, 40.0, 50.0), py=np.where(t < 2, 20.0, 1.0))  # winger
+    d = O.drawn(pd.concat(fill + [jump, walk, wing, flag]),
+                pd.concat([tl, tl.assign(person=101, team=1), tl.assign(person=102, team=1), tl.assign(person=103)]))
+    d = d[d.drawn]
+    assert not ((d.px > 100) & (d.py.between(55, 65))).any()   # no dot on the coach
+    assert not ((d.person == 103) & (d.px > 100)).any()       # no dot on the coach at the flag
+    assert ((d.px > 100) & (d.py > 65)).any()                  # the corner taker keeps his
+    assert (d[d.py < 2].person == 102).any()                   # a winger's piece that jumped along the touchline too
+    t = np.round(np.arange(300) / 15, 4)   # 20 s
+    tl = pd.DataFrame(dict(t=t, frame=np.arange(300), person=100, team=0, role=4, px=40.0, py=2.0, seen=True, piece=-1))
+    fill = [pd.DataFrame(dict(t=t, frame=np.arange(300), kind="player", team=k % 2, person=-1, id=k, px=20.0 + 3 * k, py=20.0))
+            for k in range(20)]
+    coach = pd.DataFrame(dict(t=t, frame=np.arange(300), kind="player", team=0, person=100, id=60,
+                              px=40 + 0.5 * np.sin(t), py=2.0))                   # a name on a coach at the bench
+    wing = coach.assign(id=61, person=101, team=1, px=30 + 2 * t)                 # a winger running down the line
+    coach2 = coach.assign(id=62, person=-1, px=45.0)                              # the other bench
+    wait = coach.assign(id=63, person=102, team=1, px=60.0, py=66.0)             # a player waiting on the other touchline
+    d = O.drawn(pd.concat(fill + [coach, wing, coach2, wait]),
+                pd.concat([tl, tl.assign(person=101, team=1), tl.assign(person=102, team=1)]))
+    d = d[d.drawn]
+    assert not (d.person == 100).any() and (d.person == 101).any() and (d.person == 102).any()
+
+
 def test_glide_moves_guesses_never_seen_dots():
     i = np.arange(61)
     tl = pd.DataFrame(dict(t=i * 0.1, person=100, team=1, seen=(i < 20) | (i > 40),
@@ -166,6 +199,7 @@ if __name__ == "__main__":
     test_estimate_inside_the_picture_is_moved_out_of_view()
     test_guess_in_plain_view_is_never_solid()
     test_only_boxes_on_camera_are_drawn()
+    test_whole_pitch_staff_by_the_line_lose_a_name_that_jumped_onto_them()
     test_glide_moves_guesses_never_seen_dots()
     test_piece_carried_through_dropped_detections()
     test_dashed_only_out_of_sight_never_doubled_never_sliding()

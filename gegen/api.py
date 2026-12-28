@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from . import db
 from .db import Drawing, Event, Match, Player, Shot, engine
+from .events import TURNOVER_KINDS
 
 app = FastAPI(title="gegen")
 db.init()
@@ -94,7 +95,7 @@ def match(match_id: int):
             d["stats"] = d["stats"] | dict(shots=tot["shots"], goals=tot["goals"], xg=tot["xg"])
             return d
         return dict(id=m.id, title=m.title, played_on=m.played_on, duration_min=m.duration_min, media=_media(m), camera=_camera(m.run_dir),
-                    pitch=[m.pitch_l, m.pitch_w],
+                    pitch=[m.pitch_l, m.pitch_w], fixed_camera=_is_rig(Path(m.run_dir)),
                     teams=[dict(side=t.side, name=t.name, color=t.color,
                                 stats=t.stats | {k: v for k, v in db.shot_totals(m.shots, t.side).items() if k in ("shots", "shots_on_target", "goals")})
                            for t in m.teams],
@@ -108,7 +109,7 @@ def report(match_id: int, kind: Literal["pdf", "xlsx"]):
     from . import export
     m = match(match_id)
     if kind == "pdf":
-        evs = [e for e in events(match_id) if e["kind"] in ("pass", "turnover") and e["x0"] is not None and e["x1"] is not None]
+        evs = [e for e in events(match_id) if e["kind"] in PASS_KINDS + TURNOVER_KINDS and e["x0"] is not None and e["x1"] is not None]
         maps = {p["id"]: dict(heat=player_heat(p["id"], 42, 28)["cells"],   # the dashboard's 2.5 m zones
                               passes=[e for e in evs if e["side"] == p["side"] and e["from_role"] == p["role"]])
                 for p in m["players"]} if "tactical" in m["media"] else {}
@@ -254,8 +255,79 @@ def events(match_id: int, kind: str | None = None):
         q = select(Event).where(Event.match_id == match_id).order_by(Event.t)
         if kind:
             q = q.where(Event.kind == kind)
-        return [dict(t=e.t, kind=e.kind, side=e.side, from_role=e.from_role, to_role=e.to_role,
-                     x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1) for e in s.scalars(q)]
+        return [_event(e) for e in s.scalars(q)]
+
+
+def _event(e):
+    return dict(id=e.id, t=e.t, kind=e.kind, side=e.side, from_role=e.from_role, to_role=e.to_role,
+                x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1)
+
+
+# detected: pass; tackle, interception, turnover (= lost ball; side = the team that lost it); contested (touch noise,
+# hidden in the app); the rest a person sets
+EventKind = Literal["pass", "through ball", "cross", "turnover", "tackle", "interception", "contested", "clearance", "save", "foul"]
+PASS_KINDS = ("pass", "through ball", "cross")
+
+
+class EventEdit(BaseModel):
+    t: float | None = Field(None, ge=0)
+    kind: EventKind | None = None
+    side: Literal[0, 1] | None = None
+
+
+def _forget_pass_map(m, e):
+    if m.run_dir:
+        (Path(m.run_dir) / "platform" / f"{e.side}_{e.from_role}_passes.png").unlink(missing_ok=True)
+
+
+@app.patch("/api/events/{event_id}")
+def edit_event(event_id: int, body: EventEdit):
+    """A person's correction of an event's time, kind or team (events have no review: they show as found)."""
+    with Session(engine) as s:
+        e = s.get(Event, event_id)
+        if not e:
+            raise HTTPException(404, "event not found")
+        m = s.get(Match, e.match_id)
+        if body.t is not None and body.t > m.duration_min * 60 + 60:
+            raise HTTPException(422, "time is past the end of the video")
+        _forget_pass_map(m, e)
+        for k in ("t", "kind", "side"):
+            if getattr(body, k) is not None:
+                setattr(e, k, getattr(body, k))
+        if body.side is not None:
+            e.from_role = e.to_role = -1   # the players were of the other team
+        s.commit()
+        return _event(e)
+
+
+class NewEvent(BaseModel):
+    t: float = Field(ge=0)
+    kind: EventKind
+    side: Literal[0, 1]
+
+
+@app.post("/api/matches/{match_id}/events")
+def add_event(match_id: int, body: NewEvent):
+    with Session(engine) as s:
+        m = _match(s, match_id)
+        if body.t > m.duration_min * 60 + 60:
+            raise HTTPException(422, "time is past the end of the video")
+        e = Event(match_id=m.id, t=body.t, kind=body.kind, side=body.side, from_role=-1, to_role=-1)
+        s.add(e)
+        s.commit()
+        return _event(e)
+
+
+@app.delete("/api/events/{event_id}")
+def delete_event(event_id: int):
+    with Session(engine) as s:
+        e = s.get(Event, event_id)
+        if not e:
+            raise HTTPException(404, "event not found")
+        _forget_pass_map(s.get(Match, e.match_id), e)
+        s.delete(e)
+        s.commit()
+        return {"deleted": event_id}
 
 
 @app.get("/api/matches/{match_id}/video/{which}")
@@ -393,6 +465,34 @@ def tracking(match_id: int, t0: float = Query(0, ge=0), t1: float = Query(60, ge
     return dict(t0=t0, t1=t1, frames=frames)
 
 
+FOCUS_VERSION = 5   # bump when gegen.follow changes: cached focus.json files are recomputed
+
+
+@app.get("/api/matches/{match_id}/focus")
+def focus(match_id: int):
+    """Where the play is in the picture, for the Follow view of a camera that never moves (gegen.follow): per step
+    [t, x, y] as shares of the video's width and height."""
+    import cv2
+    from . import follow
+    with Session(engine) as s:
+        m = _match(s, match_id)
+        run, video = Path(m.run_dir), m.video
+    if not _is_rig(run):
+        raise HTTPException(404, "only for a camera that never moves")
+    cache = run / "focus.json"
+    if cache.exists() and cache.stat().st_mtime >= (run / "tracks.parquet").stat().st_mtime:
+        got = json.loads(cache.read_text())
+        if got.get("version") == FOCUS_VERSION:
+            return got
+    cap = cv2.VideoCapture(str(video))
+    w, h = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+    cap.release()
+    df = pd.read_parquet(run / "tracks.parquet", columns=["t", "kind", "team", "x0", "y0", "x1", "y1", "px", "py"])
+    out = dict(version=FOCUS_VERSION, step=follow.STEP_S, points=follow.track(df, w, h))
+    cache.write_text(json.dumps(out))
+    return out
+
+
 @app.get("/api/players/{player_id}/heat")
 def player_heat(player_id: int, nx: int = Query(21, ge=4, le=105), ny: int = Query(14, ge=4, le=68)):
     """Where a player was: share of their on-camera time per pitch cell (nx by ny over the match's pitch)."""
@@ -425,8 +525,8 @@ def player_map(player_id: int, kind: str):
         if cache.exists():
             return FileResponse(cache)
         ev = s.scalars(select(Event).where(Event.match_id == p.match_id, Event.side == p.side, Event.from_role == p.role,
-                                           Event.kind.in_(("pass", "turnover")), Event.x0.is_not(None), Event.x1.is_not(None)))
-        passes = pd.DataFrame([dict(x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1, complete=e.kind == "pass") for e in ev],
+                                           Event.kind.in_(PASS_KINDS + TURNOVER_KINDS), Event.x0.is_not(None), Event.x1.is_not(None)))
+        passes = pd.DataFrame([dict(x0=e.x0, y0=e.y0, x1=e.x1, y1=e.y1, complete=e.kind in PASS_KINDS) for e in ev],
                               columns=["x0", "y0", "x1", "y1", "complete"])
         shots = pd.DataFrame([dict(x=x.x, y=x.y, outcome=x.outcome, xg=x.xg) for x in
                               s.scalars(select(Shot).where(Shot.match_id == p.match_id, Shot.side == p.side, Shot.role == p.role, Shot.x.is_not(None),
@@ -648,9 +748,41 @@ def _start_pitchmap_job(match_id, run, what):
     (run / "pitchmap_job.json").write_text(json.dumps(dict(state="running", step="starting", pid=proc.pid)))
 
 
+def _is_rig(run):
+    return (run / "camera.parquet").exists() and "rig" in pd.read_parquet(run / "camera.parquet").columns
+
+
 @app.get("/api/matches/{match_id}/pitchmap")
 def pitchmap(match_id: int):
-    return _pitchmap_status(_run_of(match_id)[0])
+    run = _run_of(match_id)[0]
+    if _is_rig(run):   # two lenses on a fixed mast: one pitch map for the whole match, nothing to stitch
+        pz = json.loads((run / "pitch.json").read_text())
+        return dict(job=None, ready=False, rig=dict(L=pz["L"], W=pz["W"]))
+    return _pitchmap_status(run)
+
+
+@app.get("/api/matches/{match_id}/rigcheck.jpg")
+def rig_check_image(match_id: int, t: float | None = None):
+    """A two-lens match's panorama at time t (default: mid-match) with its fitted pitch lines drawn on it."""
+    import cv2
+    from . import rig as R
+    run = _run_of(match_id)[0]
+    if not _is_rig(run):
+        raise HTTPException(404, "not a two-lens match")
+    with Session(engine) as s:
+        m = _match(s, match_id)
+        video, dur = m.video, m.duration_min * 60
+    cap = cv2.VideoCapture(str(video))
+    cap.set(cv2.CAP_PROP_POS_MSEC, 1000 * (dur / 2 if t is None else t))
+    ok, im = cap.read()
+    cap.release()
+    if not ok:
+        raise HTTPException(404, "the panorama video can't be read")
+    pz = json.loads((run / "pitch.json").read_text())
+    pano = R.Pano(np.load(run / "camera_C.npy"))
+    R.draw_lines(im, lambda X: pano.project(None, X[:, :2]), pz["L"], pz["W"], color=(0, 230, 255), width=2)
+    ok, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return Response(buf.tobytes(), media_type="image/jpeg")
 
 
 @app.get("/api/matches/{match_id}/pitchmap.jpg")
@@ -686,6 +818,8 @@ def _not_busy(run):
 def pitchmap_build(match_id: int):
     """Stitch the whole match into one picture and find the pitch on it (background, minutes)."""
     run, has_video = _run_of(match_id)
+    if _is_rig(run):
+        raise HTTPException(422, "a two-lens match has one fixed pitch map: nothing to stitch")
     _not_busy(run)
     if not has_video:
         raise HTTPException(422, "the original video file is not available")
@@ -929,11 +1063,12 @@ def _job(job_id):
 
 @app.put("/api/uploads")
 async def upload(request: Request, filename: str = Query(..., max_length=200), title: str | None = Query(None, max_length=120),
-                 played_on: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$")):
-    """The video is the raw request body, streamed to disk (no multipart: that would buffer in /tmp)."""
+                 played_on: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"), kind: Literal["pano"] | None = None):
+    """The video is the raw request body, streamed to disk (no multipart: that would buffer in /tmp).
+    kind=pano: a panorama or other camera that never moves (the user marks the pitch once, gegen.panocal)."""
     from . import process as PR
     try:
-        job = PR.new_job(filename, title, played_on)
+        job = PR.new_job(filename, title, played_on, kind)
     except ValueError as e:
         raise HTTPException(400, str(e))
     dest = db.ROOT / job["video"]
@@ -957,6 +1092,69 @@ async def upload(request: Request, filename: str = Query(..., max_length=200), t
     return job
 
 
+class RigUpload(BaseModel):
+    left: list[str] = Field(min_length=1, max_length=20)
+    right: list[str] = Field(min_length=1, max_length=20)
+    title: str | None = Field(None, max_length=120)
+    played_on: str | None = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+@app.post("/api/uploads/rig")
+def new_rig_upload(body: RigUpload):
+    """A two-lens match: names its files (each lens's in recording order); each is then sent to its slot."""
+    from . import process as PR
+    try:
+        return PR.new_rig_job(dict(left=body.left, right=body.right), body.title, body.played_on)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.put("/api/uploads/{job_id}/{lens}/{index}")
+async def rig_upload_file(job_id: str, lens: Literal["left", "right"], index: int, request: Request):
+    """One lens file of a two-lens match, as the raw request body (streamed to disk)."""
+    from . import process as PR
+    job = _job(job_id)
+    if job.get("kind") != "rig" or job["state"] != "uploading":
+        raise HTTPException(409, "this match isn't waiting for files")
+    if not 0 <= index < len(job["lenses"][lens]):
+        raise HTTPException(404, "no such file slot")
+    slot = job["lenses"][lens][index]
+    dest = db.ROOT / slot["path"]
+    size = 0
+    try:
+        with open(dest, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+                size += len(chunk)
+    except Exception:   # the browser went away mid-upload
+        dest.unlink(missing_ok=True)
+        raise
+    if size == 0:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400, "the file was empty")
+    job = _job(job_id)   # re-read: other files may have arrived meanwhile
+    job["lenses"][lens][index].update(size=size, done=True)
+    job["size"] = sum(f["size"] for k in job["lenses"] for f in job["lenses"][k])
+    PR.save(job)
+    return job
+
+
+@app.post("/api/uploads/{job_id}/start")
+def rig_upload_start(job_id: str):
+    """All lens files are in: queue the match."""
+    from . import process as PR
+    job = _job(job_id)
+    if job.get("kind") != "rig" or job["state"] != "uploading":
+        raise HTTPException(409, "this match isn't waiting to start")
+    missing = [f["name"] for k in job["lenses"] for f in job["lenses"][k] if not f["done"]]
+    if missing:
+        raise HTTPException(400, f"still missing: {', '.join(missing)}")
+    job.update(state="queued", message="Waiting to start")
+    PR.save(job)
+    PR.ensure_worker()
+    return job
+
+
 @app.get("/api/jobs")
 def jobs():
     from . import process as PR
@@ -969,7 +1167,7 @@ def cancel_job(job_id: str):
     job = _job(job_id)
     if job["state"] == "running":
         PR.cancel_flag(job_id).touch()   # the worker stops the current step and marks the job
-    elif job["state"] in ("queued", "uploading"):
+    elif job["state"] in ("queued", "uploading", "needs_pitch"):
         job.update(state="cancelled", message="Cancelled")
         PR.save(job)
     return _job(job_id)
@@ -986,6 +1184,67 @@ def retry_job(job_id: str):
         s.update(state="pending", progress=0.0)
         s.pop("started", None), s.pop("finished", None)
     job.update(state="queued", progress=0.0, error=None, eta_s=None, message="Waiting to start", warnings=[], log=[])
+    PR.save(job)
+    PR.ensure_worker()
+    return job
+
+
+@app.get("/api/jobs/{job_id}/frame.jpg")
+def job_frame(job_id: str, t: float | None = Query(None, ge=0)):
+    """A still of an uploaded video (default: a third of the way in) for marking the pitch."""
+    import cv2
+    job = _job(job_id)
+    cap = cv2.VideoCapture(str(db.ROOT / job["video"]))
+    dur = job.get("video_info", {}).get("duration_s", 0)
+    cap.set(cv2.CAP_PROP_POS_MSEC, 1000 * (dur / 3 if t is None else t))
+    ok, img = cap.read()
+    cap.release()
+    if not ok:
+        raise HTTPException(404, "no frame at that time")
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    return Response(buf.tobytes(), media_type="image/jpeg")
+
+
+class PanoPoints(BaseModel):
+    pitch: tuple[float, float] | Literal["auto"]
+    points: list[tuple[str, float, float]] = Field(min_length=4, max_length=40)   # pitch spot name (gegen.rig), u, v (px)
+
+
+def _pano_fit(job, body):
+    from . import panocal
+    info = job.get("video_info")
+    if job.get("kind") != "pano" or not info:
+        raise HTTPException(409, "this job doesn't take pitch spots")
+    pitch = "auto" if body.pitch == "auto" else f"{body.pitch[0]:g}x{body.pitch[1]:g}"
+    try:
+        fitted, errs = panocal.fit(dict(size=[info["width"], info["height"]], pitch=pitch, points=[list(p) for p in body.points]), log=lambda _: None)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    return fitted, errs
+
+
+@app.post("/api/jobs/{job_id}/pitchfit")
+def job_pitch_preview(job_id: str, body: PanoPoints):
+    """Fit the pitch to the spots marked so far: the lines to draw over the still, each spot's error and the size."""
+    from . import panocal
+    fitted, errs = _pano_fit(_job(job_id), body)
+    return dict(lines=panocal.overlay(fitted), errors=[round(e, 1) for e in errs], L=round(fitted["L"], 1), W=round(fitted["W"], 1))
+
+
+@app.post("/api/jobs/{job_id}/pitch")
+def job_pitch(job_id: str, body: PanoPoints):
+    """Save the pitch from the marked spots and carry on processing."""
+    from . import process as PR
+    job = _job(job_id)
+    if job["state"] != "needs_pitch":
+        raise HTTPException(409, "this match isn't waiting for its pitch")
+    fitted, errs = _pano_fit(job, body)
+    run = db.ROOT / job["run"]
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "pano_fit.json").write_text(json.dumps(dict(fitted, points=[list(p) for p in body.points], errors=errs), indent=1))
+    for st in job["stages"]:   # timings start again: the wait for the user isn't processing time
+        st.pop("started", None), st.pop("finished", None)
+    job.update(state="queued", message="Waiting to start", warnings=[])   # check runs again and re-adds its own
     PR.save(job)
     PR.ensure_worker()
     return job

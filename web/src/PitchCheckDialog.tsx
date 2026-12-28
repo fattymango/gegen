@@ -118,7 +118,14 @@ export default function PitchCheckDialog({ match: m, onClose, onDone, onPoints }
         <button className="ghost close" onClick={() => dialog.current?.close()} aria-label="Close">×</button>
       </div>
       <div className="calib-body">
-        {running ? (
+        {pm?.rig ? (
+          <div className="pcheck-start">
+            <p>Two lenses on a fixed mast: Gegen fitted the pitch once for the whole match
+              ({Math.round(pm.rig.L)} × {Math.round(pm.rig.W)} m). Yellow is where it puts the lines; they should sit on the paint.</p>
+            <img src={api.rigCheck(m.id)} alt="The panorama with the fitted pitch lines drawn on it" style={{ width: '100%', borderRadius: 6 }} />
+            <div className="calib-actions"><button className="primary" onClick={() => dialog.current?.close()}>Close</button></div>
+          </div>
+        ) : running ? (
           <div className="calib-running" role="status">
             <div className="spinner" aria-hidden />
             <div><b>{pm?.job?.step?.startsWith('stitch') || pm?.job?.step === 'finding the pitch' ? 'Finding the pitch…' : 'Working…'}</b>

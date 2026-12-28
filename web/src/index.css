@@ -219,6 +219,11 @@ kbd { font: 600 10px/1 system-ui, sans-serif; color: var(--muted); border: 1px s
 .scrub .marker { position: absolute; top: 4px; width: 8px; height: 8px; margin-left: -4px; padding: 0; border-radius: 50%; border: 2px solid #000; z-index: 1; }
 .scrub .marker.goal { top: 1px; width: 14px; height: 14px; margin-left: -7px; }
 .scrub .marker:hover { transform: scale(1.3); }
+.scrub .marker.event { top: 5px; width: 2px; height: 8px; margin-left: -1px; border: 0; border-radius: 1px; z-index: 0; opacity: .75; }
+.scrub .marker.event:hover { transform: scaleY(1.6); opacity: 1; }
+.scrub .marker.ev-turnover, .scrub .marker.ev-interception { top: 3px; height: 12px; width: 3px; }
+.scrub .marker.ev-tackle, .scrub .marker.ev-foul, .scrub .marker.ev-clearance { top: 11px; height: 6px; width: 3px; }
+.scrub .marker.ev-save { top: 3px; height: 12px; width: 4px; opacity: 1; }
 .scrub:focus-visible { outline: 2px solid #fff; }
 .hover-time { position: absolute; bottom: 20px; transform: translateX(-50%); background: rgba(0, 0, 0, .85); color: #fff; font-size: 11px;
   padding: 2px 6px; border-radius: 4px; pointer-events: none; font-variant-numeric: tabular-nums; }
@@ -302,6 +307,16 @@ kbd { font: 600 10px/1 system-ui, sans-serif; color: var(--muted); border: 1px s
 .sp-error { margin: 8px 0 0; color: #fca5a5; font-size: 12px; }
 .player .sp-stop { margin-top: 10px; background: none; border: 0; padding: 0; font-size: 11px; color: rgba(240, 239, 236, .55); text-decoration: underline; }
 .pc.ask { font-size: 12px; }
+.ev-pick { position: relative; }
+.ev-pick summary { list-style: none; cursor: pointer; }
+.ev-pick summary::-webkit-details-marker { display: none; }
+.ev-pick > div { position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 5; display: grid; gap: 2px; min-width: 170px; padding: 8px;
+  border-radius: 10px; background: rgba(15, 15, 18, .95); border: 1px solid rgba(255, 255, 255, .15); font-size: 13px; color: #fff; }
+.ev-pick label { display: flex; gap: 8px; align-items: center; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+.ev-pick label:hover { background: rgba(255, 255, 255, .08); }
+.ev-pick label .dim { margin-left: auto; color: rgba(255, 255, 255, .5); }
+.ev-all { display: flex; gap: 6px; padding: 4px 6px 0; }
+.ev-all button { flex: 1; font-size: 12px; padding: 4px; }
 
 /* drawing on the tactical board */
 .tactical { position: relative; }
@@ -528,7 +543,7 @@ main { max-width: 1312px; margin: 0 auto; padding: 24px 24px 64px; }
 .player { container-type: inline-size; }
 .pc-time { white-space: nowrap; }
 @container (max-width: 760px) { .vol, .speed .pc:not([aria-pressed="true"]) { display: none; } }
-@container (max-width: 440px) { .pc.frame, .pc.mute, .pc.ask { display: none; } .pc-time { margin-left: 4px; } }
+@container (max-width: 440px) { .pc.frame, .pc.mute, .pc.ask, .ev-pick { display: none; } .pc-time { margin-left: 4px; } }
 
 /* ---- uploads and processing ---- */
 .uploads { display: grid; gap: 12px; margin-bottom: 20px; }
@@ -657,3 +672,33 @@ main { max-width: 1312px; margin: 0 auto; padding: 24px 24px 64px; }
 .board-overlay .tactical, .board-overlay .tactical-msg { padding: 0; }
 .board-overlay .tactical-msg { aspect-ratio: auto; padding: 18px 8px; font-size: 12px; background: rgba(13, 13, 13, .8); }
 .board-overlay .pitch .surface { fill-opacity: .8; }
+
+/* upload: one video or two lenses */
+.dz-mode { display: flex; gap: 6px; margin-bottom: 12px; }
+.dz-mode button { background: transparent; border: 1px solid var(--border); color: var(--ink-2); padding: 4px 10px; border-radius: 999px; font-size: 12px; cursor: pointer; }
+.dz-mode button.on { background: var(--ink); color: var(--page); border-color: transparent; }
+.dz-form.rig { grid-template-columns: 1fr 1fr; align-items: start; }
+.dz-form.rig .span { grid-column: 1 / -1; margin: 0; }
+.dz-form.rig .dz-actions { grid-column: 1 / -1; justify-content: flex-end; }
+@media (max-width: 900px) { .dz-form.rig { grid-template-columns: 1fr; } }
+/* marking the pitch on a panorama (PanoPitchDialog) */
+.modal.panopitch { width: 97vw; max-width: none; margin: 2vh auto auto; }   /* top-anchored: the picture must not move while spots are being clicked */
+.pp-ask { margin: 0; font-size: 15px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.pp-image { cursor: crosshair; }
+.pp-loupe { position: absolute; pointer-events: none; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 2px 10px rgba(0, 0, 0, .6);
+  background-repeat: no-repeat; background-color: #000; }
+.pp-loupe::after { content: ""; position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px;
+  border: 1px solid #ff3df0; border-radius: 50%; }
+.pp-row { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 16px; align-items: start; }
+.pp-spots { margin: 0; padding: 0; list-style: none; columns: 2; column-gap: 20px; }
+.pp-spots li { display: flex; gap: 6px; align-items: center; padding: 3px 6px; border-radius: 6px; break-inside: avoid; }
+.pp-spots li.on { background: var(--surface-2); outline: 1px solid var(--ink); }
+.pp-spots li.set button.linkish { color: var(--ink); }
+.pp-spots li:not(.set) button.linkish { color: var(--muted); }
+.pp-spots li .ghost { margin-left: auto; padding: 0 6px; }
+.pp-spots .bad { color: var(--critical); }
+.pp-side { display: grid; gap: 10px; align-content: start; }
+.pp-side .size input { width: 64px; }
+/* Follow view (fixed cameras): the video is zoomed and moved inside the player; the spacer keeps the player 16:9 */
+.player .follow-space { aspect-ratio: 16 / 9; width: 100%; }
+.player video.follow { position: absolute; max-width: none; aspect-ratio: auto; object-fit: fill; }

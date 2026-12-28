@@ -56,6 +56,9 @@ KEEPER_FIX_TEAM = True    # also re-team coloured tracks living in the box their
 KEEPER_BOX_SHARE = 0.8   # a track living inside its own penalty area this much of the time is the keeper...
 KEEPER_DEEP_SHARE = 0.5  # ...if it is also the player nearest that goal line this often (attackers crowding the box at
                          # a corner live there too, but are not the deepest: they became extra "keepers", up to 7 at once)
+WHOLE_PITCH_PLAYERS = 19  # median players per frame from which the camera sees the whole pitch, not a follow-cam crop...
+WHOLE_BOX_SHARE = 0.4     # ...then a keeper may be out of his box more (sweeping): in it this share of his track
+WHOLE_DEEP_SHARE = 0.75   # ...as long as he is the deepest player this much of it
 
 
 def mark_keepers(df):
@@ -68,6 +71,8 @@ def mark_keepers(df):
     df["keeper"] = False   # every keeper must pass the place test: the colour/pass guess also picked corner takers
     p = df[(df.kind == "player") & df.px.notna()]
     lo, hi = p.groupby("frame").px.transform("min"), p.groupby("frame").px.transform("max")
+    # the whole pitch in view all match (two-lens rig): a keeper is seen even when he comes out of his box
+    whole = p.groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS if len(p) else False
     team_was = df.team.copy()
     for pid, g in p.groupby("id"):
         if len(g) < 50:
@@ -78,7 +83,8 @@ def mark_keepers(df):
                 continue
             inside = (np.abs(g.px - goal) <= P.MARK["box_d"]) & (np.abs(g.py - W / 2) <= P.MARK["box_w"] / 2)
             deep = (g.px <= lo[g.index]) if goal < P.L / 2 else (g.px >= hi[g.index])
-            if inside.mean() >= KEEPER_BOX_SHARE and deep.mean() >= KEEPER_DEEP_SHARE:
+            if (inside.mean() >= KEEPER_BOX_SHARE and deep.mean() >= KEEPER_DEEP_SHARE) or \
+                    (whole and inside.mean() >= WHOLE_BOX_SHARE and deep.mean() >= WHOLE_DEEP_SHARE):
                 m = (df.id == pid) & (df.kind == "player")
                 df.loc[m, "team"], df.loc[m, "keeper"] = team, True
                 break
@@ -95,8 +101,53 @@ def mark_keepers(df):
 LINESMAN_M = 2.5         # a linesman lives on a touchline: within this many metres of it, or outside...
 LINESMAN_SHARE = 0.85    # ...for this share of a long track (wingers visit the line, they don't live on it)
 LINESMAN_MIN_ROWS = 150  # ~10 s at 15 analysed fps
+WHOLE_LINE_M = 5.0       # whole-pitch views: the band is wider, since at the far touchline a pixel is ~0.5 m deep and
+                         # coaches at the benches mapped 3-4 m inside it (two-lens Vole clip: dots on the board)
+
+
+def by_whole_line(px, py):
+    """Whole-pitch views: feet in the band along a touchline, or along a goal line wide of the goal area (coaches by the
+    corner flag on the two-lens Vole clip; a keeper stays in front of his goal)."""
+    wide = np.abs(np.asarray(py) - P.W / 2) > P.MARK["gbox_w"] / 2
+    return ((py < WHOLE_LINE_M) | (py > P.W - WHOLE_LINE_M)
+            | (wide & ((px < WHOLE_LINE_M) | (px > P.L - WHOLE_LINE_M))))
+
+
 OWN_KIT_RATIO = 0.5      # a shirt this much closer to its team's kit than to the other's is clearly that team: not an official
 OFFICIAL_RATIO = 0.7     # a shirt this much closer to the linesmen's colour than to either kit is an official (one kit for all)
+REF_OVERLAP = 0.1        # ...but there is one referee: a track overlapping a more referee-like one for longer than this share is a player
+
+
+REF_ODD = 25.0     # Lab units: a shirt this far from the kit of the team it was put in is unusual for that team...
+REF_SAME = 18.0    # ...referee pieces are alike each other within this...
+REF_COVER = 0.3    # ...never two at once, and together cover this share of the match
+
+
+def whole_pitch_officials(p, shirt, team, n, on_line, kits):
+    """Officials when the whole pitch is seen all match (two-lens rig). Anyone living on a touchline is not a player,
+    whatever the colour (linesmen, coaches and subs standing at the line: players visit it, they don't live there).
+    The referee is the one person whose shirt is unusual for the team he was put in, the same in every piece, and
+    never there twice at once: of the candidates' colours, the one whose alike, non-overlapping pieces cover most of
+    the match (at least REF_COVER). No linesmen needed to learn his colour (none may be seen, or none in yellow)."""
+    lines = shirt.index[(n.values >= LINESMAN_MIN_ROWS) & (on_line.values >= LINESMAN_SHARE)]
+    g = p.groupby("id")
+    t0, t1 = g.t.min().reindex(shirt.index), g.t.max().reindex(shirt.index)
+    own = np.array([np.linalg.norm(shirt.loc[i].values - kits.loc[team[i]].values) if team[i] in kits.index else np.inf
+                    for i in shirt.index])
+    cand = shirt.index[(own > REF_ODD) & (n.values >= 30) & ~shirt.index.isin(lines)]
+    best, best_cover = [], 0.0
+    for seed in cand:
+        alike = [i for i in cand if np.linalg.norm(shirt.loc[i].values - shirt.loc[seed].values) < REF_SAME]
+        taken = []
+        for i in sorted(alike, key=lambda i: -n[i]):
+            if all(min(t1[i], t1[j]) - max(t0[i], t0[j]) <= REF_OVERLAP * (t1[i] - t0[i]) for j in taken):
+                taken.append(i)
+        cover = sum(t1[i] - t0[i] for i in taken)
+        if cover > best_cover:
+            best, best_cover = taken, cover
+    span = p.t.max() - p.t.min()
+    ref = best if span > 0 and best_cover >= REF_COVER * span else []
+    return list(lines) + list(ref)
 
 
 def mark_officials(df):
@@ -120,12 +171,31 @@ def mark_officials(df):
     other = np.where(team.values >= 0, d[np.arange(len(d)), 1 - team.clip(lower=0).values], np.inf)
     clearly_team = own < OWN_KIT_RATIO * other
     on_line = ((p.py < LINESMAN_M) | (p.py > W - LINESMAN_M)).groupby(p.id).mean().reindex(shirt.index)
+    if p.groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS:   # whole pitch in view all match (gegen.rig)
+        on_line = by_whole_line(p.px, p.py).groupby(p.id).mean().reindex(shirt.index)
+        ids = whole_pitch_officials(p, shirt, team, n, on_line, kits)
+        m = df.id.isin(ids) & (df.kind == "player") & ~df.keeper
+        df.loc[m, "team"], df.loc[m, "official"] = -1, True
+        return df
     lines = (n.values >= LINESMAN_MIN_ROWS) & (on_line.values >= LINESMAN_SHARE) & ~clearly_team
     official = lines.copy()
     if lines.any():
         colour = np.average(shirt.values[lines], axis=0, weights=n.values[lines])
         d_off = np.linalg.norm(shirt.values - colour, axis=1)
-        official |= (d_off < OFFICIAL_RATIO * d.min(1)) & (n.values >= 30)
+        ref = np.flatnonzero((d_off < OFFICIAL_RATIO * d.min(1)) & (n.values >= 30) & ~lines)
+        whole = p.groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS
+        if not whole:   # follow cam: as before (the one-referee rule is unscored on the Sunday / Rangers truth)
+            official[ref] = True
+            ref = ref[:0]
+        # one referee at a time: most referee-like first, then only tracks not overlapping him in time. A kit close
+        # to the officials' colour (yellow and black stripes vs a yellow referee) otherwise turns whole players into him.
+        t0, t1 = g.t.min().values, g.t.max().values
+        taken = []
+        for i in ref[np.argsort((d_off / np.maximum(d.min(1), 1e-6))[ref])]:
+            over = sum(max(0.0, min(t1[i], t1[j]) - max(t0[i], t0[j])) for j in taken)
+            if over <= REF_OVERLAP * (t1[i] - t0[i]):
+                taken.append(i)
+        official[taken] = True
     ids = shirt.index[official]
     m = df.id.isin(ids) & (df.kind == "player") & ~df.keeper
     df.loc[m, "team"], df.loc[m, "official"] = -1, True

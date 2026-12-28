@@ -242,6 +242,12 @@ def extend_pieces(df, dets, cam_df, C, max_s=EXTEND_S, thr=EXTEND_IOU, L=105.0, 
     n = pd.DataFrame(new)
     xy = P.to_metres(n.t.values, n.x.values, n.y1.values, cam_df, C)
     n["px"], n["py"] = xy[:, 0], xy[:, 1]
+    if "rig" in cam_df:   # whole pitch in view: a new piece living by a touchline is bench staff, as in roles (a coach in
+        from .roles import by_whole_line   # a dark top took a team's kit colour and got a dot on the far line)
+        by_line = by_whole_line(n.px, n.py).groupby(n.id).transform("mean")
+        n = n[(by_line < 0.5) | (n.id < ORPHAN_ID0)]
+        if n.empty:
+            return df
     return pd.concat([df, n[df.columns.intersection(n.columns)]], ignore_index=True).sort_values(["t", "id"]).reset_index(drop=True)
 
 
@@ -329,8 +335,17 @@ def timeline_claimed(df, L=105.0, W=68.0):
     return df, tl
 
 
+def _view(cam, p):
+    """What _inside needs of a camera at params p: its homography, or the panorama itself (gegen.rig)."""
+    return cam.H(p) if hasattr(cam, "H") else cam
+
+
 def _inside(Hm, xy, w, h, edge):
     """Pitch points xy (..., 2) that the camera (homography Hm, picture w x h) shows, more than edge from each border."""
+    if not isinstance(Hm, np.ndarray):   # panorama
+        uv, ok = Hm.project(None, xy.reshape(-1, 2))
+        u, v = uv[:, 0].reshape(xy.shape[:-1]), uv[:, 1].reshape(xy.shape[:-1])
+        return ok.reshape(xy.shape[:-1]) & (u > edge * w) & (u < (1 - edge) * w) & (v > edge * h) & (v < (1 - edge) * h)
     q = np.concatenate([xy, np.ones(xy.shape[:-1] + (1,))], -1) @ Hm.T
     z = q[..., 2]
     u, v = q[..., 0] / np.where(z > 0, z, 1), q[..., 1] / np.where(z > 0, z, 1)
@@ -365,7 +380,7 @@ def keep_out_of_view(tl, cam_df, C, L=105.0, W=68.0, edge=VIEW_EDGE, vmax=EST_MA
     inner = np.zeros((T, N), bool)
     for k in np.flatnonzero((~S).any(1)):
         if not bad[k]:
-            inner[k] = inside(cam.H(prm[k]), X[k], EDGE_BAND)
+            inner[k] = inside(_view(cam, prm[k]), X[k], EDGE_BAND)
     on = pd.DataFrame(S).rolling(STATE_MIN_N, center=True, min_periods=1).mean().values > 0.5
     S = S | (on & ~inner)
     for n in range(N):   # a dashed spell under DASH_MIN_S between two solid ones, at the picture edge: he is cut off
@@ -379,7 +394,7 @@ def keep_out_of_view(tl, cam_df, C, L=105.0, W=68.0, edge=VIEW_EDGE, vmax=EST_MA
         est = ~S[k] & ~np.isnan(X[k, :, 0])
         tgt = X[k].copy()
         if est.any() and not bad[k]:
-            Hm = cam.H(prm[k])
+            Hm = _view(cam, prm[k])
             j = np.flatnonzero(est & inside(Hm, X[k]))
             if len(j):
                 p0 = X[k, j][:, None, :]
@@ -449,7 +464,15 @@ DRAW_HOLD_S = 0.5    # a piece missed this long or less between two of its boxes
 DRAW_SLACK_M = 1.0   # ...a box further than this + MAX_RUN_MS * dt from the piece's last box starts a new dot
 DOT_ID0 = 20_000_000  # dot ids (a piece, cut at jumps) start here
 KIT_N = 9            # kit colour check: rolling median over this many of a piece's boxes
+STILL_S, STILL_M, STILL_MS = 10.0, 3.5, 1.0   # whole view: a dot by a line this long, within this spread (m) or this slow
+                                              # on average (m/s), is staff even with a name
 DRAW_OFF_M = 1.0     # boxes whose feet map further than this off the pitch (bench, spectators, mapping slips): not drawn
+
+
+WHOLE_PITCH_PLAYERS = 19   # as roles: median players per frame from which the camera sees the whole pitch
+OFF_INSIDE_M = 3.0         # officials at least this far inside the touchlines: the referee
+OFF_KIT_RATIO_WHOLE = 0.35  # whole view: a piece is the referee's only if its kit is this much nearer his than its team's
+                            # (first half: at 1.0 a fifth of white/red rows were dropped, 3 of 11 dots missing)
 
 
 def drawn(df, tl, L=105.0, W=68.0):
@@ -467,16 +490,23 @@ def drawn(df, tl, L=105.0, W=68.0):
     if lab:   # a piece the tracker moved onto a referee: his kit (rolling median) is nearer the officials' than the team's
         p = p.sort_values(["id", "t"])
         kit = p.groupby("id")[["L", "A", "B"]].transform(lambda c: c.rolling(KIT_N, center=True, min_periods=1).median()).values
-        off = df[df.official.fillna(False).astype(bool)][["L", "A", "B"]].median().values
+        offs = df[df.official.fillna(False).astype(bool)]
+        whole = df[df.kind == "player"].groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS
+        if whole:   # whole-pitch view: officials include coaches standing at the line; the kit to avoid is the referee's
+            offs = offs[offs.py.between(OFF_INSIDE_M, W - OFF_INSIDE_M)]
+        off = offs[["L", "A", "B"]].median().values
         team = np.stack([df[(df.kind == "player") & (df.team == k)][["L", "A", "B"]].median().values for k in (0, 1)])
         d_team = np.linalg.norm(kit - team[p.team.values.astype(int)], axis=1)
-        p = p[~(np.linalg.norm(kit - off, axis=1) < d_team)]
+        # whole view: the referee's kit may sit close to a team's (yellow vs white under floodlights): only clearly his
+        p = p[~(np.linalg.norm(kit - off, axis=1) < (OFF_KIT_RATIO_WHOLE if whole else 1.0) * d_team)]
     # the tracker sometimes moves a piece onto another player: cut it wherever it moves faster than anyone runs, so each
     # part is its own dot (smoothing a cut-less jump made a dot slide across the pitch at 40 m/s)
     p = p.sort_values(["id", "t"])
     dt, step = p.groupby("id").t.diff(), np.hypot(p.groupby("id").px.diff(), p.groupby("id").py.diff())
     cut = (p.id != p.id.shift()) | (step > DRAW_SLACK_M + MAX_RUN_MS * dt) | (dt > DRAW_HOLD_S + 1e-6)   # ...or after a gap
+    jumped = cut & (p.id == p.id.shift())   # a dot that starts where its piece jumped (or came back after a gap)
     p = p.assign(piece=p.id, id=DOT_ID0 + cut.cumsum())
+    jumped = set(p.id[jumped])
     p = p[p.groupby("id").t.transform("size") >= DRAW_MIN_N]
     out = []
     for pid, g in p.groupby("id"):
@@ -492,6 +522,33 @@ def drawn(df, tl, L=105.0, W=68.0):
     d = d[d.px.between(-DRAW_OFF_M, L + DRAW_OFF_M) & d.py.between(-DRAW_OFF_M, W + DRAW_OFF_M)]
     d = d.sort_values("n", ascending=False)
     d.loc[(d.person >= 0) & d.duplicated(["person", "t"]), "person"] = -1   # a name on two boxes: the longer piece keeps it
+    if df[df.kind == "player"].groupby("frame").size().median() >= WHOLE_PITCH_PLAYERS:
+        # whole-pitch view: a dot mostly without a player's name, living by a touchline, is bench staff (coaches in dark
+        # tops took a team's kit colour: dots on the far line all match on the two-lens Vole clip)
+        from . import pitch as P
+        from .roles import WHOLE_LINE_M, by_whole_line
+        # On a goal line wide of the goal a name doesn't save a dot that began with a jump: the piece leapt from a player
+        # onto staff there and kept his name (Vole 10:14, 11:34; a corner taker walks to the flag, no jump). Not on the
+        # touchlines: wingers' pieces jump there too (that cut 5% of the dots)
+        goal = ((d.px < WHOLE_LINE_M) | (d.px > L - WHOLE_LINE_M)) & ((d.py - W / 2).abs() > P.MARK["gbox_w"] / 2)   # corners too
+        g = d.assign(line=by_whole_line(d.px, d.py), named=(d.person >= 0) & ~(d.piece.isin(jumped) & goal)).groupby("piece")
+        staff = g.line.transform("mean").ge(0.5) & g.named.transform("mean").lt(0.5)   # (a name can land on him briefly)
+        # ...and, name or not, a dot standing still by a line: coaches at the bench carried players' names for minutes
+        # (Vole: 5 of 6 checked); wingers on the line move 6-16 m at 1.2-2.6 m/s
+        o = d.sort_values("t")
+        step = np.hypot(o.groupby("piece").px.diff(), o.groupby("piece").py.diff()).groupby(o.piece).sum()
+        h = o.groupby("piece").agg(dur=("t", lambda t: t.max() - t.min()), sx=("px", "std"), sy=("py", "std"))
+        still = (h.dur >= STILL_S) & ((np.hypot(h.sx, h.sy) < STILL_M) | (step / h.dur.clip(lower=1e-6) < STILL_MS))
+        # only by the benches' touchline (the one more still dots stand on) and the goal lines: a player waiting on the
+        # other touchline at a dead ball stood still 14 s (Vole 23:46)
+        far = o.groupby("piece").py.median() < W / 2
+        on_line = d.assign(line=by_whole_line(d.px, d.py)).groupby("piece").line.mean() >= 0.5
+        bench_far = h.dur[still & on_line & far].sum() >= h.dur[still & on_line & ~far].sum()
+        other = (d.py > W - WHOLE_LINE_M) if bench_far else (d.py < WHOLE_LINE_M)
+        other = (other & (d.px > WHOLE_LINE_M) & (d.px < L - WHOLE_LINE_M)).groupby(d.piece).mean() >= 0.5
+        still &= ~other.reindex(still.index).fillna(False)
+        staff |= g.line.transform("mean").ge(0.5) & d.piece.map(still).fillna(False).astype(bool)
+        d = d[~staff]
     role = tl.groupby("person").role.first()
     frame = pd.concat([df[["t", "frame"]], tl[["t", "frame"]]]).groupby("t").frame.first()
     d = d.assign(frame=frame.reindex(d.t).values, role=d.person.map(role).fillna(-1).astype(int), seen=True, hide=False,
@@ -535,7 +592,7 @@ def dashed(tl, cam_df, C, edge=0.0, vmax=EST_MAX_MS, near_s=DASH_NEAR_S, view_m=
     xy = g[["px", "py"]].values
     for k in np.unique(ti[~bad[ti]]):
         m = ti == k
-        Hm = cam.H(prm[k])
+        Hm = _view(cam, prm[k])
         hidden[m] = ~_inside(Hm, xy[m], cam.w, cam.h, edge)
         if isinstance(cam, P.Camera):   # feet just under the picture: his body is in it, so he would be seen
             import cv2

@@ -11,6 +11,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from .events import TURNOVER_KINDS
+
 
 def lab_to_hex(lab):
     bgr = cv2.cvtColor(np.uint8([[lab]]), cv2.COLOR_Lab2BGR)[0, 0]
@@ -22,7 +24,7 @@ def compute_stats(df, segs, ev, poss, end_t, goal_list=(), shot_list=()):
     teams = {}
     for k in (0, 1):
         passes = int(((ev.kind == "pass") & (ev.team == k)).sum())
-        lost = int(((ev.kind == "turnover") & (ev.team == k)).sum())
+        lost = int((ev.kind.isin(TURNOVER_KINDS) & (ev.team == k)).sum())
         contested = int(((ev.kind == "contested") & (ev.team == k)).sum())
         shots_k = [x for x in shot_list if x["team"] == k]
         teams[k] = dict(
@@ -45,7 +47,7 @@ def compute_stats(df, segs, ev, poss, end_t, goal_list=(), shot_list=()):
         touches = sum(1 for s in segs if s["id"] == pid)
         made = int(((ev.kind == "pass") & (ev.frm == pid)).sum())
         recv = int(((ev.kind == "pass") & (ev.to == pid)).sum())
-        lost = int(((ev.kind == "turnover") & (ev.frm == pid)).sum())
+        lost = int((ev.kind.isin(TURNOVER_KINDS) & (ev.frm == pid)).sum())
         if touches == 0:
             continue
         players.append(dict(id=int(pid), team=int(team_of[pid]), seconds_tracked=round(seen.loc[pid, "max"] - seen.loc[pid, "min"]),

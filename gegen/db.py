@@ -13,6 +13,8 @@ import pandas as pd
 from sqlalchemy import JSON, Float, ForeignKey, Integer, String, create_engine, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
+from .events import TURNOVER_KINDS
+
 ROOT = Path(__file__).resolve().parent.parent
 DB_URL = f"sqlite:///{ROOT / 'data' / 'gegen.db'}"   # swap for a postgresql:// URL when needed
 engine = create_engine(DB_URL)
@@ -111,6 +113,8 @@ class Drawing(Base):
 
 ON_TARGET = ("goal", "saved", "on target / unclear")
 REVIEW_MATCH_S = 3.0   # a review carries over to a re-detected shot of the same team this close in time
+GOAL_MATCH_S = 30.0    # ...and a goal to a re-detected goal this close (goal times can be ~10 s off; a team can't score
+                       # twice this fast, there is a kickoff in between)
 
 
 def init():
@@ -131,6 +135,12 @@ def init():
             c.exec_driver_sql("ALTER TABLE shot ADD COLUMN review VARCHAR")
         if "original" not in cols:
             c.exec_driver_sql("ALTER TABLE shot ADD COLUMN original JSON")
+        if c.exec_driver_sql("PRAGMA user_version").scalar() < 1:   # turnovers split into tackles and interceptions
+            from .events import INTERCEPT_M, TACKLE_M
+            d = "((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0))"
+            c.exec_driver_sql(f"UPDATE event SET kind = 'tackle' WHERE kind = 'turnover' AND x1 IS NOT NULL AND {d} < {TACKLE_M ** 2}")
+            c.exec_driver_sql(f"UPDATE event SET kind = 'interception' WHERE kind = 'turnover' AND x1 IS NOT NULL AND {d} >= {INTERCEPT_M ** 2}")
+            c.exec_driver_sql("PRAGMA user_version = 1")
 
 
 def shot_totals(shots, side=None, role=None):
@@ -158,7 +168,7 @@ def player_stats(rows, ev, shots, side, role, dt):
     from .maps import running
     mine = (ev.team == side) & (ev.frm_role == role)
     passes = int(((ev.kind == "pass") & mine).sum())
-    lost = int(((ev.kind == "turnover") & mine).sum())
+    lost = int((ev.kind.isin(TURNOVER_KINDS) & mine).sum())
     received = int(((ev.kind == "pass") & (ev.team == side) & (ev.to_role == role)).sum())
     sh = shots[(shots.team == side) & (shots.role == role)] if "role" in shots else shots.iloc[:0]
     km, top = running(rows)
@@ -221,14 +231,17 @@ def import_run(run_dir, title=None, light="Team B", dark="Team A", played_on=Non
                                   to_role=int(getattr(r, "to_role", -1)), x0=_num(getattr(r, "x0", None)), y0=_num(getattr(r, "y0", None)),
                                   x1=_num(getattr(r, "x1", None)), y1=_num(getattr(r, "y1", None))))
         for r in shots.itertuples():
-            near = lambda xs: any(x["side"] == int(r.team) and abs(x["t"] - float(r.t)) <= REVIEW_MATCH_S for x in xs)
+            win = lambda x: GOAL_MATCH_S if x["outcome"] == r.outcome == "goal" else REVIEW_MATCH_S
+            near = lambda xs: any(x["side"] == int(r.team) and abs(x["t"] - float(r.t)) <= win(x) for x in xs)
             if near(human) and not near([x["original"] or x for x in reviewed]):
                 continue   # a shot the person added by hand, now found by the detector too: keep theirs only
             m.shots.append(Shot(t=float(r.t), side=int(r.team), role=int(r.role) if "role" in shots and not pd.isna(r.role) else -1,
                                 outcome=r.outcome, x=_num(r.x), y=_num(r.y), xg=_num(getattr(r, "xg", None))))
         for r in reviewed:   # a person's verdict and edits carry over to the same shot found again
             t, side = (r["original"]["t"], r["original"]["side"]) if r["original"] else (r["t"], r["side"])
-            near = [x for x in m.shots if x.side == side and abs(x.t - t) <= REVIEW_MATCH_S and x.review is None and not x.original]
+            out = r["original"]["outcome"] if r["original"] else r["outcome"]
+            near = [x for x in m.shots if x.side == side and x.review is None and not x.original
+                    and abs(x.t - t) <= (GOAL_MATCH_S if out == x.outcome == "goal" else REVIEW_MATCH_S)]
             if near:
                 x = min(near, key=lambda x: abs(x.t - t))
                 x.review = r["review"]

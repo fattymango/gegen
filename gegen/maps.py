@@ -7,6 +7,7 @@ import pandas as pd
 from mplsoccer import Pitch
 
 from .pitch import L, W
+from .events import TURNOVER_KINDS
 
 OUTCOME_COLOR = {"goal": "#f5c518", "saved": "#4fc3f7", "on target / unclear": "#4fc3f7", "blocked": "#ef9a9a",
                  "off target": "#bbbbbb", "off target / unclear": "#bbbbbb"}
@@ -109,7 +110,7 @@ def player_cards(df, ev, shots, colors, team_names=("Team A", "Team B")):
             name = "goalkeeper" if role == 10 else role_name(centre, (rows.px.median(), rows.py.median()), attack)
             mine = (ev.team == team) & (ev.frm_role == role) if "frm_role" in ev else ev.frm.isin(set(rows.id))
             pas = ev[(ev.kind == "pass") & mine].assign(complete=True)
-            lost = ev[(ev.kind == "turnover") & mine].assign(complete=False)
+            lost = ev[ev.kind.isin(TURNOVER_KINDS) & mine].assign(complete=False)
             passes = pd.concat([pas, lost]).dropna(subset=["x0", "x1"]) if "x0" in ev else pd.DataFrame(columns=["x0", "y0", "x1", "y1", "complete"])
             sm = (shots.team == team) & (shots.role == role) if "role" in shots else shots.player.isin(set(rows.id))
             sh = shots[sm].dropna(subset=["x"]) if len(shots) and "x" in shots else pd.DataFrame(columns=["x", "y", "outcome"])

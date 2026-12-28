@@ -42,8 +42,9 @@ def motion(df):
     return p.groupby("frame").agg(t=("t", "first"), v=("v", "median")).set_index("t").v
 
 
-def kickoffs(df):
-    """Teams split into their own halves AND everyone standing still (waiting for the whistle)."""
+def kickoffs(df, cands=None):
+    """Teams split into their own halves AND everyone standing still (waiting for the whistle). cands: the detector's
+    raw ball candidates (t, px, py), for the ball resting on the centre spot (ball_on_spot)."""
     p = df[(df.kind == "player") & (df.team >= 0) & ~df.keeper]
     # pitch length when calibrated; otherwise either image axis (side cameras split teams left/right,
     # cameras behind a goal split them top/bottom)
@@ -84,7 +85,7 @@ def kickoffs(df):
     out = [k for k in merged if KICKOFF_MIN_S <= k["t1"] - k["t0"] <= KICKOFF_MAX_S]
     if "px" in df and df.px.notna().any():
         out = [k for k in out if at_centre(k, df) is not False]
-        out += [k for k in ball_on_spot(df) if not any(abs(k["t1"] - o["t1"]) <= 30 for o in out)]
+        out += [k for k in ball_on_spot(df, cands) if not any(abs(k["t1"] - o["t1"]) <= 30 for o in out)]
     return sorted(out, key=lambda k: k["t0"])
 
 
@@ -111,25 +112,40 @@ def at_centre(k, df):
 
 
 SPOT_BALL_M = 3.0      # a ball resting this close to the centre spot...
-SPOT_BALL_S = 2.0      # ...for this long (pieces up to 5 s apart joined)...
+SPOT_BALL_S = 0.4      # ...for this long (pieces up to 5 s apart joined)... (was 2 s: on the two-lens half the
+                       # kicker hid the ball on the spot, seen only 0.4-0.5 s before the 26:05 and 36:53 kickoffs)
 SPOT_LOOKBACK_S = 45.0  # such a kickoff names a goal only if the ball was in a goal this soon before (real: 10-30 s;
                         # Spain-France 35:42 had a slow midfield ball on the spot 72 s after a near miss)
 SPOT_SPLIT_M = 8.0     # ...with the two teams' medians this far apart along the pitch = a kickoff, even if players
                        # never stood still (youth teams walk back): found Rangers' 5:12 goal, missed by the formation test
 
 
-def ball_on_spot(df):
-    """Kickoffs seen from the ball: it rests on the centre spot while the teams stand in opposite halves."""
+SPOT_OWN_SHARE = 0.45  # ...and at least this share of each team's outfield players in its own half (real kickoffs:
+                       # 0.54+; a ball rolling over the spot in open play: 0.25, 0.40 on the two-lens match)
+
+
+def ball_on_spot(df, cands=None):
+    """Kickoffs seen from the ball: it rests on the centre spot while the teams stand in opposite halves. cands: raw
+    ball candidates count too: the ball path can leave a resting ball for a stray candidate elsewhere (full-res
+    two-lens clip: path on the spot 0.3 s of the 2:58 kickoff, the detector's candidates 177-186 s)."""
     from .pitch import L, W
-    b = real_balls(df).sort_values("t")
+    b = real_balls(df)[["t", "px", "py"]]
+    if cands is not None and len(cands):
+        b = pd.concat([b, cands[["t", "px", "py"]]], ignore_index=True)
+    b = b.dropna().sort_values("t")
     b = b[np.hypot(b.px - L / 2, b.py - W / 2) < SPOT_BALL_M]
     p = df[(df.kind == "player") & (df.team >= 0) & ~df.keeper & df.px.notna()]
+    sides = own_goals(df) if len(b) else None
     out = []
     for _, e in b.groupby((b.t.diff() > 5.0).cumsum()):
         t0, t1 = e.t.min(), e.t.max()
-        med = p[(p.t >= t0) & (p.t <= t1)].groupby("team").px.median()
-        if t1 - t0 >= SPOT_BALL_S and len(med) == 2 and abs(med.iloc[0] - med.iloc[1]) >= SPOT_SPLIT_M:
-            out.append(dict(t0=float(t0), t1=float(t1), lookback=SPOT_LOOKBACK_S))
+        g = p[(p.t >= t0 - 1) & (p.t <= t1)]
+        med = g.groupby("team").px.median()
+        own = sides(t0)
+        share = [((g[g.team == tm].px < L / 2) == (own.get(tm, 0.0) < L / 2)).mean() for tm in (0, 1)]
+        if (t1 - t0 >= SPOT_BALL_S and len(med) == 2 and abs(med.iloc[0] - med.iloc[1]) >= SPOT_SPLIT_M
+                and min(share) >= SPOT_OWN_SHARE):
+            out.append(dict(t0=float(t0), t1=float(t1), lookback=SPOT_LOOKBACK_S, share=float(min(share))))
     return out
 
 
@@ -141,6 +157,10 @@ RESTART_SLACK_S = 1.0  # kickoff end is found from smoothed motion, so play may 
 ATTACK_S = 30       # the scoring team's attack: longest same-team run of touches in this window before the goal
 
 
+BOX_SHARE = 0.75       # a kickoff from the spot this clean (share of each team in its own half; false restarts: 0.66 at
+                       # most on the test matches) is a goal even if the ball was never seen in the goal mouth, when it
+                       # was seen in the goal area before (ground 2: the far goal ~60 m away at the lens edge, ball 2 px)
+GOAL_LINE_M = 2.0      # a ball this close to a goal line is in that goal's mouth whatever the ball path did
 GOAL_VISIT_GAP_S = 1.0  # ball out of the goal mouth this long = a new visit; the goal is the start of the last visit
                         # (was 5 s: the visit then began at the shot before, Sunday/Rangers goals 6-7 s early)
 JUMP_M = 25.0       # the ball path moved this far in one step into the goal mouth: it switched to another object
@@ -181,17 +201,22 @@ def goals(kicks, segs, df, cam_C=None):
         from .pitch import L, W
         b = real_balls(df).sort_values("t")
         in_goal = b[in_goal_mouth(b, cam_C)]
+        in_box = b[((b.px < P.MARK["gbox_d"]) | (b.px > L - P.MARK["gbox_d"])) & ((b.py - W / 2).abs() < P.MARK["gbox_w"] / 2)]
         sides = own_goals(df)
     out = []
     for k in kicks:
         look = k.get("lookback", GOAL_LOOKBACK_S)
         a = active.loc[k["t0"] - look:k["t0"] - 3]
-        if a.empty:
+        if a.empty and not pitch:   # with a pitch the ball in a goal decides (ground 2: a slow far-goal scramble)
             continue
-        t_goal = a.index.max()
+        t_goal = a.index.max() if len(a) else None
         goal_side = None
         if pitch:   # a goal puts the ball in a goal mouth: no ball in a goal -> a stoppage, not a goal
-            g = in_goal[(in_goal.t >= k["t0"] - look) & (in_goal.t <= k["t0"])]
+            after = out[-1]["restart_t"] if out else -np.inf   # ...after the last goal's restart (a long stoppage then
+            g = in_goal[(in_goal.t >= max(k["t0"] - look, after)) & (in_goal.t <= k["t0"])]   # found that goal again)
+            boxed = g.empty and k.get("share", 0) >= BOX_SHARE
+            if boxed:
+                g = in_box[(in_box.t >= max(k["t0"] - look, after)) & (in_box.t <= k["t0"])]
             if g.empty:
                 continue
             ep_id = (g.t.diff().fillna(0) > GOAL_VISIT_GAP_S).cumsum()
@@ -199,7 +224,12 @@ def goals(kicks, segs, df, cam_C=None):
             # the last visit before the kickoff (earlier ones can be near-misses), skipping visits the path jumped
             # into (a spare ball by the goal line picked up while the real ball is out of view)
             real = [e for e in eps if not _jumped_in(b, e)]
-            episode = (real or eps)[-1]
+            # only jumped-in visits: something else ball-like, unless the ball sits on the goal line itself (a ball
+            # 5-10 m behind the net during a substitution "scored" on the two-lens match)
+            line = [e for e in eps if boxed or (np.minimum(e.px.abs(), (e.px - L).abs()) <= GOAL_LINE_M).any()]
+            if not real and not line:
+                continue
+            episode = (real or line)[-1]
             t_goal = float(episode.t.iloc[0])
             goal_side = 0.0 if episode.px.median() < L / 2 else L
         w = [s for s in segs if t_goal - ATTACK_S <= s["t1"] <= t_goal + 2]
@@ -580,6 +610,9 @@ END_FROM_ON_M, END_CENTRAL_ON_M = 35.0, 30.0   # ...looser for balls arriving be
 END_CLOSER_M = 2.0    # ...and the ball got this much nearer the goal on the way
 END_MIN_DT_S = 0.1     # kick -> goal line at least this long...
 END_MIN_MS = 10.0      # ...closing on the goal at least this fast (and below SHOT_MAX_MS)
+END_REACH = True       # ...ignoring touches far upfield of the kick (see end_shots)
+END_REACH_M = 5.0
+END_KEEPER_MS = 5.0    # ...or this fast when the defending keeper plays it there (a parry slows the ball before the line)
 END_SAME_ATTACK_S = 5.0  # a second arrival by the same team this soon is the same attack (user-reviewed: 3 false of 3)
 END_ENTRY_GAP_S = 0.3  # ball out of the goal-line zone this long, then back = a new arrival
 END_LATE_S = 0.3      # opponent "touches" this close before the end are the ball arriving at the keeper/defender
@@ -610,12 +643,19 @@ def end_shots(df, segs, dead, sides, cam_C=None):
         att = [tm for tm, g in sides(te).items() if g != goal]
         if not att:
             continue
+        to_goal = lambda o, k="mx1": np.hypot(goal - o.get(k, np.nan), W / 2 - o.get(k.replace("x", "y"), np.nan))
         mine = [s for s in segs if te - END_BACK_S <= s["t1"] <= te and s["team"] == att[0] and not s.get("keeper")]
+        if END_REACH:   # touches further from this goal than any shot are the ball path on something else for a moment
+            mine = [s for s in mine if to_goal(s) <= END_FROM_ON_M]
         if not mine:
             continue
         s = mine[-1]
-        if is_dead(s["t1"]) or any(o["team"] != att[0] and s["t1"] < o["t0"] < te - END_LATE_S for o in segs if not o.get("keeper")):
-            continue   # an opponent played it on the way (a clearance, a pass): touches just before the end are noise
+        # an opponent played it on the way (a clearance, a pass): touches just before the end are noise, and so are
+        # "touches" further from the goal than the kick (the path briefly on a boot or head upfield)
+        if is_dead(s["t1"]) or any(o["team"] != att[0] and s["t1"] < o["t0"] < te - END_LATE_S
+                                   and not (END_REACH and to_goal(o, "mx0") > to_goal(s) + END_REACH_M)
+                                   for o in segs if not o.get("keeper")):
+            continue
         x0, y0 = s.get("mx1", np.nan), s.get("my1", np.nan)
         if np.isnan([x0, y0]).any():
             continue
@@ -626,12 +666,12 @@ def end_shots(df, segs, dead, sides, cam_C=None):
         far, wide_kick = (END_FROM_ON_M, END_CENTRAL_ON_M) if on else (END_FROM_M, END_CENTRAL_M)
         if d0 > far or abs(y0 - W / 2) > wide_kick or d0 - d1 < END_CLOSER_M:
             continue
+        keeper = any(o.get("keeper") and o["team"] != att[0] and te - END_LATE_S <= o["t0"] <= te + 1.0 for o in segs)
         dt, closing = te - s["t1"], (d0 - d1) / max(te - s["t1"], 1e-3)
-        if dt < END_MIN_DT_S or not END_MIN_MS <= closing <= SHOT_MAX_MS:
+        if dt < END_MIN_DT_S or not (END_KEEPER_MS if keeper else END_MIN_MS) <= closing <= SHOT_MAX_MS:
             continue   # arrived at once or impossibly fast: the "kick" was someone else's touch; slow: a roll, not a shot
         if out and out[-1]["team"] == att[0] and s["t1"] - out[-1]["t"] < END_SAME_ATTACK_S:
             continue
-        keeper = any(o.get("keeper") and o["team"] != att[0] and te - END_LATE_S <= o["t0"] <= te + 1.0 for o in segs)
         out.append(dict(t=float(s["t1"]), team=att[0], player=s["id"], speed=round(float(closing), 1),
                         outcome="saved" if keeper else ("on target / unclear" if on else "off target"),
                         u=s["x1"], v=s["y1"], x=float(x0), y=float(y0), end_y=None if np.isnan(y_end) else round(y_end, 1)))
