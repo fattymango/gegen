@@ -15,6 +15,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PORT: u16 = 8000;
 const UV_VERSION: &str = "0.13.10";
 const TORCH: [&str; 2] = ["torch==2.14.1", "torchvision==0.29.1"];
+
+/// What `print(torch.__version__, torchvision.__version__)` shows when TORCH is installed from `build`'s index.
+fn torch_wanted(build: &str) -> String {
+    TORCH.map(|t| format!("{}+{build}", t.split("==").nth(1).unwrap())).join(" ")
+}
 const PNL_COMMIT: &str = "42088864170f75ea02e76d20e9a9a1db59edb3e3"; // github.com/mguti97/PnLCalib, as install.sh
 const PNL_RELEASE: &str = "https://github.com/mguti97/PnLCalib/releases/download/v1.0.0";
 const PNL_WEIGHTS: [(&str, &str); 2] = [
@@ -400,19 +405,23 @@ fn setup(root: &Path, w: &mut Work) -> Res<()> {
         w.cmd(Command::new(&uv).args(["venv", "--managed-python", "--python", "3.12", ".venv"]).current_dir(root).envs(env.clone()))?;
     }
     let gpu = has_nvidia();
-    w.step(if gpu { "PyTorch for NVIDIA cards (about 3 GB, the longest step)" } else { "PyTorch" });
-    let index = match (gpu, gpu && blackwell()) {
-        (true, true) => "https://download.pytorch.org/whl/cu130",
-        (true, false) => "https://download.pytorch.org/whl/cu126",
-        _ => "https://download.pytorch.org/whl/cpu",
+    let build = match (gpu, gpu && blackwell()) {
+        (true, true) => "cu130",
+        (true, false) => "cu126",
+        _ => "cpu",
     };
+    let index = format!("https://download.pytorch.org/whl/{build}");
+    // Updates skip the PyTorch step when the exact build is already there (its label promised a 3 GB download).
     // An install from before Blackwell cards got CUDA 13.0 has the CUDA 12.6 build, which already counts as
     // torch==2.14.1 to uv: swap it once, on the next update.
-    let cuda = quiet(Command::new(&py).args(["-c", "import torch; print(torch.version.cuda)"])).output();
-    let on_cu13 = cuda.map(|o| String::from_utf8_lossy(&o.stdout).trim().starts_with("13.")).unwrap_or(false);
-    let swap: &[&str] =
-        if index.ends_with("cu130") && !on_cu13 { &["--reinstall-package", "torch", "--reinstall-package", "torchvision"] } else { &[] };
-    w.cmd(Command::new(&uv).args(["pip", "install", "--python"]).arg(&py).args(TORCH).args(swap).args(["--index-url", index]).current_dir(root).envs(env.clone()))?;
+    let have = quiet(Command::new(&py).args(["-c", "import torch, torchvision; print(torch.__version__, torchvision.__version__)"])).output();
+    let have = have.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if have != torch_wanted(build) {
+        w.step(if gpu { "PyTorch for NVIDIA cards (about 3 GB, the longest step)" } else { "PyTorch" });
+        let swap: &[&str] =
+            if build == "cu130" && !have.contains("+cu130") { &["--reinstall-package", "torch", "--reinstall-package", "torchvision"] } else { &[] };
+        w.cmd(Command::new(&uv).args(["pip", "install", "--python"]).arg(&py).args(TORCH).args(swap).args(["--index-url", &index]).current_dir(root).envs(env.clone()))?;
+    }
     w.step("Python packages");
     w.cmd(Command::new(&uv).args(["pip", "install", "--python"]).arg(&py).args(["-r", "requirements.lock"]).current_dir(root).envs(env))?;
     for (file, name, url) in MODELS {
@@ -773,6 +782,11 @@ fn write(p: &Path, s: &str) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn torch_build_matches_what_python_prints() {
+        assert_eq!(torch_wanted("cu126"), "2.14.1+cu126 0.29.1+cu126");
+    }
 
     #[test]
     fn versions() {
