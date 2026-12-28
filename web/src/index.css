@@ -702,3 +702,6 @@ main { max-width: 1312px; margin: 0 auto; padding: 24px 24px 64px; }
 /* Follow view (fixed cameras): the video is zoomed and moved inside the player; the spacer keeps the player 16:9 */
 .player .follow-space { aspect-ratio: 16 / 9; width: 100%; }
 .player video.follow { position: absolute; max-width: none; aspect-ratio: auto; object-fit: fill; }
+/* drawn straight: the canvas shows the picture, the (invisible) video under it still takes the clicks */
+.player video.follow.under { opacity: 0; }
+.player canvas.follow-straight { position: absolute; inset: 0; width: 100%; aspect-ratio: 16 / 9; pointer-events: none; }
